@@ -9,4 +9,4 @@ name = "vex-hub"
 path = "src/main.rs"
 
 [dependencies]
-vex-proto.workspace = true
+proto.workspace = true

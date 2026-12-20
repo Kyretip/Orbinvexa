@@ -1,7 +1,10 @@
 [package]
-name = "vex-proto"
+name = "proto"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true

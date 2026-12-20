@@ -10,4 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 vex-client-core.workspace = true
-vex-proto.workspace = true
+proto.workspace = true

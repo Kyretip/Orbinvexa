@@ -1,0 +1,229 @@
+use crate::{
+    BincodeCodec, ChannelId, ControlMsg, DEFAULT_MAX_MESSAGE_BYTES, ENVELOPE_HEADER_LEN, E2eMsg,
+    Envelope, ErrorCode, FsEntry, MessageCodec, PeerId, PeerRole, ProtoError, ShellType,
+    StreamType, decode_control, decode_e2e, encode_control, encode_e2e,
+};
+
+#[test]
+fn envelope_wire_roundtrip_and_layout() {
+    let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+    let env = Envelope::new(PeerId::new(0x0102_0304), StreamType::FileTransfer, payload.clone());
+
+    let wire = env.to_wire_bytes();
+    assert_eq!(wire.len(), ENVELOPE_HEADER_LEN + payload.len());
+    assert_eq!(&wire[0..4], &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(wire[4], StreamType::FileTransfer as u8);
+    assert_eq!(&wire[5..], payload.as_slice());
+
+    let decoded = Envelope::from_wire_bytes(&wire, 1024).expect("valid envelope");
+    assert_eq!(decoded, env);
+}
+
+#[test]
+fn envelope_wire_rejects_truncated_unknown_stream_and_oversized() {
+    assert!(matches!(
+        Envelope::from_wire_bytes(&[0, 1, 2, 3], 1024),
+        Err(ProtoError::TruncatedEnvelope {
+            expected: 5,
+            actual: 4
+        })
+    ));
+
+    assert!(matches!(
+        Envelope::from_wire_bytes(&[0, 0, 0, 1, 255, 1, 2], 1024),
+        Err(ProtoError::UnknownStreamType(255))
+    ));
+
+    assert!(matches!(
+        Envelope::from_wire_bytes(&[0, 0, 0, 1, 2, 10, 20, 30, 40], 3),
+        Err(ProtoError::PayloadTooLarge {
+            actual: 4,
+            limit: 3
+        })
+    ));
+}
+
+#[test]
+fn envelope_bincode_roundtrip() {
+    let codec = BincodeCodec::default();
+    let env = Envelope::new(77u32, StreamType::Command, vec![1, 2, 3, 4, 5]);
+    let bytes = codec.encode(&env).expect("encode envelope");
+    let decoded: Envelope = codec.decode(&bytes).expect("decode envelope");
+    assert_eq!(decoded, env);
+}
+
+#[test]
+fn control_msg_all_variants_roundtrip() {
+    let messages = vec![
+        ControlMsg::AuthRequest {
+            token: Some("host-secret-token".to_string()),
+        },
+        ControlMsg::AuthRequest { token: None },
+        ControlMsg::AuthResponse {
+            authenticated: true,
+            peer_id: Some(12),
+            reason: None,
+        },
+        ControlMsg::CreateChannel {
+            password: Some("s3cr3t!".to_string()),
+            max_peers: 16,
+            chunk_size: 65_536,
+        },
+        ControlMsg::ChannelCreated {
+            channel_id: "chan_alpha-01".to_string(),
+            peer_id: 1,
+            max_peers: 16,
+            chunk_size: 65_536,
+        },
+        ControlMsg::JoinChannel {
+            channel_id: "chan_alpha-01".to_string(),
+            password: None,
+            role: PeerRole::Node,
+        },
+        ControlMsg::PeerJoined {
+            channel_id: "chan_alpha-01".to_string(),
+            peer_id: 2,
+            role: PeerRole::Host,
+        },
+        ControlMsg::PeerDisconnected {
+            peer_id: 2,
+            reason: "idle timeout".to_string(),
+        },
+        ControlMsg::Error {
+            code: ErrorCode::ChannelFull,
+            msg: "channel at capacity".to_string(),
+        },
+    ];
+
+    for msg in messages {
+        let encoded = encode_control(&msg).expect("encode control");
+        let decoded = decode_control(&encoded).expect("decode control");
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn e2e_msg_all_variants_roundtrip() {
+    let messages = vec![
+        E2eMsg::HandshakeInit {
+            public_key: [0x11; 32],
+        },
+        E2eMsg::HandshakeAck {
+            public_key: [0x22; 32],
+        },
+        E2eMsg::ExecRequest {
+            id: 1,
+            shell: ShellType::PowerShell,
+            command: "Get-Process".to_string(),
+        },
+        E2eMsg::ExecResponse {
+            id: 1,
+            stdout: "ok\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_ms: 42,
+        },
+        E2eMsg::FsListRequest {
+            id: 2,
+            path: "/var/log".to_string(),
+        },
+        E2eMsg::FsListResponse {
+            id: 2,
+            entries: vec![FsEntry {
+                name: "vex.log".to_string(),
+                is_dir: false,
+                size: 4096,
+                readonly: true,
+            }],
+        },
+        E2eMsg::FsReadRequest {
+            id: 3,
+            path: "/etc/hosts".to_string(),
+            offset: 0,
+            max_bytes: 1024,
+        },
+        E2eMsg::FsReadResponse {
+            id: 3,
+            data: b"127.0.0.1 localhost\n".to_vec(),
+            eof: true,
+        },
+        E2eMsg::FsWriteRequest {
+            id: 4,
+            path: "/tmp/out.bin".to_string(),
+            data: vec![9, 8, 7],
+            append: false,
+        },
+        E2eMsg::FsWriteResponse {
+            id: 4,
+            bytes_written: 3,
+        },
+        E2eMsg::FilePullInit {
+            path: "/data/archive.tar".to_string(),
+            offset: 131_072,
+        },
+        E2eMsg::FilePushInit {
+            path: "/data/deploy.bin".to_string(),
+            total_size: 1_048_576,
+            blake3_hash: [0xAB; 32],
+        },
+        E2eMsg::FileChunk {
+            seq: 9,
+            data: vec![0x55; 1024],
+        },
+        E2eMsg::FileAck {
+            next_offset: 65_536,
+            verified: true,
+        },
+        E2eMsg::Error {
+            id: Some(4),
+            code: ErrorCode::FileLocked,
+            msg: "resource busy".to_string(),
+        },
+    ];
+
+    for msg in messages {
+        let encoded = encode_e2e(&msg).expect("encode e2e");
+        let decoded = decode_e2e(&encoded).expect("decode e2e");
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn codec_enforces_size_limit_and_rejects_trailing_bytes() {
+    let small_codec = BincodeCodec::with_limit(32);
+    let big_msg = E2eMsg::FileChunk {
+        seq: 0,
+        data: vec![0xAA; 64],
+    };
+    assert!(small_codec.encode(&big_msg).is_err());
+
+    let msg = ControlMsg::AuthRequest { token: None };
+    let mut bytes = encode_control(&msg).expect("encode");
+    bytes.push(0xFF);
+    assert!(matches!(decode_control(&bytes), Err(ProtoError::Deserialize(_))));
+    assert_eq!(BincodeCodec::default().max_bytes(), DEFAULT_MAX_MESSAGE_BYTES);
+}
+
+#[test]
+fn channel_id_validation_and_sensitive_debug_redaction() {
+    assert!(ChannelId::new("prod_node-01").is_ok());
+    assert!(ChannelId::new("").is_err());
+    assert!(ChannelId::new("bad channel!").is_err());
+    assert!(ChannelId::new("a".repeat(65)).is_err());
+
+    let ctrl = ControlMsg::CreateChannel {
+        password: Some("ULTRA_SECRET_PW".to_string()),
+        max_peers: 4,
+        chunk_size: 4096,
+    };
+    let ctrl_dbg = format!("{ctrl:?}");
+    assert!(!ctrl_dbg.contains("ULTRA_SECRET_PW"));
+
+    let e2e = E2eMsg::ExecRequest {
+        id: 7,
+        shell: ShellType::Bash,
+        command: "cat /etc/shadow".to_string(),
+    };
+    let e2e_dbg = format!("{e2e:?}");
+    assert!(!e2e_dbg.contains("/etc/shadow"));
+}
