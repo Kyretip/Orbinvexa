@@ -1,0 +1,13 @@
+[package]
+name = "vex"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vex"
+path = "src/main.rs"
+
+[dependencies]
+vex-client-core.workspace = true
+vex-proto.workspace = true

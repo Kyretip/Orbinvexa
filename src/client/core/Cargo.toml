@@ -1,0 +1,9 @@
+[package]
+name = "vex-client-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vex-proto.workspace = true
+vex-crypto.workspace = true

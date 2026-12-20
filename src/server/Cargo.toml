@@ -1,0 +1,12 @@
+[package]
+name = "vex-hub"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vex-hub"
+path = "src/main.rs"
+
+[dependencies]
+vex-proto.workspace = true
