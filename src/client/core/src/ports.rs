@@ -30,7 +30,7 @@ impl RelayStream {
     }
 }
 
-/// Incoming blind-relayed stream accepted from a remote peer via `vex-hub`.
+/// Incoming blind-relayed stream accepted from a remote peer via `orbinvexa-hub`.
 pub struct IncomingRelayStream {
     pub source_peer_id: PeerId,
     pub stream_type: StreamType,

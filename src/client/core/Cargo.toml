@@ -1,5 +1,5 @@
 [package]
-name = "vex-client-core"
+name = "orbinvexa-client-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

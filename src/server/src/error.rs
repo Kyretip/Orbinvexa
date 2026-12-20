@@ -1,9 +1,9 @@
-//! Typed error definitions for `vex-hub`.
+//! Typed error definitions for `orbinvexa-hub`.
 
 use proto::ErrorCode;
 use thiserror::Error;
 
-/// Internal and domain errors for `vex-hub`.
+/// Internal and domain errors for `orbinvexa-hub`.
 #[derive(Debug, Error)]
 pub enum HubError {
     /// Configuration loading or validation failed.

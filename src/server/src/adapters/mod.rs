@@ -1,4 +1,4 @@
-//! Concrete Hexagonal adapters for `vex-hub`.
+//! Concrete Hexagonal adapters for `orbinvexa-hub`.
 
 pub mod console;
 pub mod quic;

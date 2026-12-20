@@ -1,4 +1,4 @@
-//! Self-signed TLS 1.3 certificate generation and fingerprint calculation for `vex-hub`.
+//! Self-signed TLS 1.3 certificate generation and fingerprint calculation for `orbinvexa-hub`.
 
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 use crate::error::HubError;
 
 /// ALPN protocol identifier negotiated over QUIC TLS 1.3.
-pub const VEX_ALPN: &[u8] = b"vex/1";
+pub const ORBINVEXA_ALPN: &[u8] = b"orbinvexa/1";
 
 /// QUIC transport keep-alive interval (1 second).
 pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -60,7 +60,7 @@ pub fn generate_self_signed_server_config(
     .with_single_cert(cert_chain, private_key)
     .map_err(|err| HubError::Tls(format!("rustls single cert config failed: {err}")))?;
 
-    tls_config.alpn_protocols = vec![VEX_ALPN.to_vec()];
+    tls_config.alpn_protocols = vec![ORBINVEXA_ALPN.to_vec()];
     tls_config.max_early_data_size = 0;
 
     let quic_crypto = QuicServerConfig::try_from(tls_config)

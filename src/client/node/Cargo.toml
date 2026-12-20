@@ -1,19 +1,19 @@
 [package]
-name = "vex-node"
+name = "orbinvexa-node"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [lib]
-name = "vex_node"
+name = "orbinvexa_node"
 path = "src/lib.rs"
 
 [[bin]]
-name = "vex-node"
+name = "orbinvexa-node"
 path = "src/main.rs"
 
 [dependencies]
-vex-client-core.workspace = true
+orbinvexa-client-core.workspace = true
 proto.workspace = true
 tokio.workspace = true
 clap.workspace = true

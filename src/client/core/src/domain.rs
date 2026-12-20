@@ -1,4 +1,4 @@
-//! Domain types and value objects for `vex-client-core`.
+//! Domain types and value objects for `orbinvexa-client-core`.
 
 use proto::{PeerId, PeerRole};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 /// Default E2E file transfer chunk size (256 KiB).
 pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 256 * 1024;
 
-/// TLS certificate verification policy when connecting to `vex-hub`.
+/// TLS certificate verification policy when connecting to `orbinvexa-hub`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsPinMode {
     /// Verify the Hub's self-signed cert against a SHA-256 hex fingerprint.
@@ -20,7 +20,7 @@ pub enum TlsPinMode {
     InsecureSkipVerify,
 }
 
-/// Connection configuration targeting a `vex-hub` endpoint.
+/// Connection configuration targeting a `orbinvexa-hub` endpoint.
 #[derive(Clone)]
 pub struct HubEndpointConfig {
     pub hub_addr: SocketAddr,

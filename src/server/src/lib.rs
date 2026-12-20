@@ -1,4 +1,4 @@
-//! `vex-hub` — Centralized QUIC blind relay server library.
+//! `orbinvexa-hub` — Centralized QUIC blind relay server library.
 //!
 //! Organized using Hexagonal Architecture (Ports & Adapters) + lightweight DDD:
 //! - [`domain`]: `Channel`, `ChannelRules`, `Peer`, runtime-swappable `HubConfig`

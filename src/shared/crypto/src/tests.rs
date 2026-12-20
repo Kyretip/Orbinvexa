@@ -30,7 +30,7 @@ fn establish_pair() -> (RatchetSession, RatchetSession) {
 #[test]
 fn ratchet_100_consecutive_messages_each_direction_and_ping_pong() {
     let (mut alice, mut bob) = establish_pair();
-    let ad = b"vex:peer-1:cmd";
+    let ad = b"orbinvexa:peer-1:cmd";
 
     // 1. 100 consecutive messages Alice -> Bob (symmetric ratchet progression)
     let mut prev_ciphertext: Option<Vec<u8>> = None;
@@ -228,10 +228,10 @@ fn argon2id_hash_verify_and_algorithm_enforcement() {
     });
 
     let hash1 = hasher
-        .hash_password("Vex-Super-Secret-Pass#2026")
+        .hash_password("Orbinvexa-Super-Secret-Pass#2026")
         .expect("hash 1");
     let hash2 = hasher
-        .hash_password("Vex-Super-Secret-Pass#2026")
+        .hash_password("Orbinvexa-Super-Secret-Pass#2026")
         .expect("hash 2");
 
     assert!(hash1.starts_with("$argon2id$v=19$"));
@@ -239,7 +239,7 @@ fn argon2id_hash_verify_and_algorithm_enforcement() {
 
     assert!(
         hasher
-            .verify_password("Vex-Super-Secret-Pass#2026", &hash1)
+            .verify_password("Orbinvexa-Super-Secret-Pass#2026", &hash1)
             .expect("verify correct")
     );
     assert!(
@@ -251,7 +251,7 @@ fn argon2id_hash_verify_and_algorithm_enforcement() {
     // Reject non-Argon2id PHC strings (algorithm downgrade protection)
     let fake_argon2i = hash1.replacen("$argon2id$", "$argon2i$", 1);
     assert!(matches!(
-        hasher.verify_password("Vex-Super-Secret-Pass#2026", &fake_argon2i),
+        hasher.verify_password("Orbinvexa-Super-Secret-Pass#2026", &fake_argon2i),
         Err(CryptoError::UnsupportedPasswordAlgorithm)
     ));
 }

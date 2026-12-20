@@ -1,19 +1,19 @@
-//! `vex-node` binary entrypoint — target PC execution agent.
+//! `orbinvexa-node` binary entrypoint — target PC execution agent.
 
 use clap::Parser;
 use std::net::SocketAddr;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use vex_client_core::{DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode};
-use vex_node::runtime::{NodeConfig, run_node};
+use orbinvexa_client_core::{DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode};
+use orbinvexa_node::runtime::{NodeConfig, run_node};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
-#[command(name = "vex-node", about = "VEX E2E encrypted target execution agent")]
+#[command(name = "orbinvexa-node", about = "ORBINVEXA E2E encrypted target execution agent")]
 struct CliArgs {
     /// Hub QUIC socket address (e.g. 127.0.0.1:4433).
-    #[arg(long, default_value = "127.0.0.1:4433", env = "VEX_HUB")]
+    #[arg(long, default_value = "127.0.0.1:4433", env = "ORBINVEXA_HUB")]
     hub: SocketAddr,
 
     /// TLS SNI server name matching the Hub certificate.
@@ -21,19 +21,19 @@ struct CliArgs {
     server_name: String,
 
     /// Channel ID to join.
-    #[arg(short, long, env = "VEX_CHANNEL")]
+    #[arg(short, long, env = "ORBINVEXA_CHANNEL")]
     channel: String,
 
     /// Optional channel password (verified on Hub via Argon2id).
-    #[arg(short, long, env = "VEX_CHANNEL_PASSWORD")]
+    #[arg(short, long, env = "ORBINVEXA_CHANNEL_PASSWORD")]
     password: Option<String>,
 
     /// Pin Hub self-signed TLS certificate by SHA-256 fingerprint.
-    #[arg(long, env = "VEX_PIN_SHA256")]
+    #[arg(long, env = "ORBINVEXA_PIN_SHA256")]
     pin_sha256: Option<String>,
 
     /// Pin Hub self-signed TLS certificate by BLAKE3 fingerprint.
-    #[arg(long, env = "VEX_PIN_BLAKE3")]
+    #[arg(long, env = "ORBINVEXA_PIN_BLAKE3")]
     pin_blake3: Option<String>,
 
     /// Skip TLS certificate fingerprint verification (dev/test only).
@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            info!("Ctrl-C received; shutting down vex-node");
+            info!("Ctrl-C received; shutting down orbinvexa-node");
             let _ = shutdown_tx.send(true);
         }
     });

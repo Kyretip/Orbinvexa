@@ -1,4 +1,4 @@
-//! Domain layer for `vex-hub` (Hexagonal core, transport-agnostic).
+//! Domain layer for `orbinvexa-hub` (Hexagonal core, transport-agnostic).
 
 pub mod channel;
 pub mod config;

@@ -1,4 +1,4 @@
-//! `vex-hub` binary entrypoint — composition root wiring CLI, `hub.toml`, QUIC server, and console.
+//! `orbinvexa-hub` binary entrypoint — composition root wiring CLI, `hub.toml`, QUIC server, and console.
 
 use clap::Parser;
 use crypto::Argon2idHasher;
@@ -9,15 +9,15 @@ use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use vex_hub::adapters::console::run_stdin_console;
-use vex_hub::adapters::quic::QuicHubServer;
-use vex_hub::adapters::rate_limiter::TokenBucketRateLimiter;
-use vex_hub::application::HubService;
-use vex_hub::domain::{HubConfig, HubFileConfig, SharedHubConfig};
-use vex_hub::ports::RelayEndpointPort;
+use orbinvexa_hub::adapters::console::run_stdin_console;
+use orbinvexa_hub::adapters::quic::QuicHubServer;
+use orbinvexa_hub::adapters::rate_limiter::TokenBucketRateLimiter;
+use orbinvexa_hub::application::HubService;
+use orbinvexa_hub::domain::{HubConfig, HubFileConfig, SharedHubConfig};
+use orbinvexa_hub::ports::RelayEndpointPort;
 
 #[derive(Debug, Parser)]
-#[command(name = "vex-hub", about = "VEX centralized QUIC blind relay server")]
+#[command(name = "orbinvexa-hub", about = "ORBINVEXA centralized QUIC blind relay server")]
 struct CliArgs {
     /// Path to optional TOML configuration file (e.g. hub.toml).
     #[arg(short, long)]
@@ -44,7 +44,7 @@ struct CliArgs {
     require_host_auth: Option<bool>,
 
     /// Master token for Host authentication (overrides hub.toml).
-    #[arg(long, env = "VEX_HOST_MASTER_TOKEN")]
+    #[arg(long, env = "ORBINVEXA_HOST_MASTER_TOKEN")]
     host_master_token: Option<String>,
 }
 
@@ -90,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cert_info = quic_server.cert_info();
 
     println!("============================================================");
-    println!(" VEX-HUB (QUIC Blind Relay) Started");
+    println!(" ORBINVEXA-HUB (QUIC Blind Relay) Started");
     println!(" Listen Addr : {}", quic_server.active_addr());
     println!(" TLS SHA-256 : {}", cert_info.sha256_fingerprint);
     println!(" TLS BLAKE3  : {}", cert_info.blake3_fingerprint);
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            info!("Ctrl-C received; shutting down vex-hub");
+            info!("Ctrl-C received; shutting down orbinvexa-hub");
             let _ = shutdown_tx.send(true);
         }
         _ = shutdown_rx.changed() => {}

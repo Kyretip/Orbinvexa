@@ -1,6 +1,6 @@
 //! Hub control-plane messages (`ControlMsg`).
 //!
-//! Processed by `vex-hub` for authentication, channel lifecycle, and peer presence.
+//! Processed by `orbinvexa-hub` for authentication, channel lifecycle, and peer presence.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -17,7 +17,7 @@ pub enum PeerRole {
     Node = 1,
 }
 
-/// Control-plane messages exchanged between Clients and `vex-hub`.
+/// Control-plane messages exchanged between Clients and `orbinvexa-hub`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMsg {
     /// Initial authentication request (optional Host authorization token).

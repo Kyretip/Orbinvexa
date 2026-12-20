@@ -1,4 +1,4 @@
-//! High-level [`VexClient`] facade for CLI, Web, and GUI frontends.
+//! High-level [`OrbinvexaClient`] facade for CLI, Web, and GUI frontends.
 
 use proto::{ControlMsg, E2eMsg, FsEntry, PeerId, PeerRole, ShellType, StreamType};
 use std::collections::HashMap;
@@ -17,9 +17,9 @@ use crate::ports::TransportPort;
 use crate::session::E2eStreamSession;
 use crate::transfer::{pull_file_over_session, push_file_over_session};
 
-/// Reusable VEX Host client orchestrating Hub control-plane, Double Ratchet command sessions,
+/// Reusable ORBINVEXA Host client orchestrating Hub control-plane, Double Ratchet command sessions,
 /// and isolated file transfer streams.
-pub struct VexClient {
+pub struct OrbinvexaClient {
     transport: Arc<dyn TransportPort>,
     channel: Option<ChannelHandle>,
     chunk_size: usize,
@@ -27,8 +27,8 @@ pub struct VexClient {
     next_req_id: AtomicU64,
 }
 
-impl VexClient {
-    /// Connects to a `vex-hub` over QUIC TLS 1.3 and authenticates if `auth_token` is configured.
+impl OrbinvexaClient {
+    /// Connects to a `orbinvexa-hub` over QUIC TLS 1.3 and authenticates if `auth_token` is configured.
     pub async fn connect_hub(config: HubEndpointConfig) -> Result<Self, ClientError> {
         let transport: Arc<dyn TransportPort> = HubRelayTransport::connect(&config).await?;
         let client = Self::with_transport(transport);
@@ -38,7 +38,7 @@ impl VexClient {
         Ok(client)
     }
 
-    /// Constructs a `VexClient` backed by any Hexagonal [`TransportPort`].
+    /// Constructs a `OrbinvexaClient` backed by any Hexagonal [`TransportPort`].
     pub fn with_transport(transport: Arc<dyn TransportPort>) -> Self {
         Self {
             transport,

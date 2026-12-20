@@ -65,7 +65,7 @@ impl HubFileConfig {
     }
 }
 
-/// Active immutable snapshot of `vex-hub` configuration.
+/// Active immutable snapshot of `orbinvexa-hub` configuration.
 #[derive(Debug, Clone)]
 pub struct HubConfig {
     pub bind_ip: IpAddr,

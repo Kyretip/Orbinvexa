@@ -5,4 +5,4 @@ pub mod hub_relay;
 pub mod tls;
 
 pub use hub_relay::HubRelayTransport;
-pub use tls::VEX_ALPN;
+pub use tls::ORBINVEXA_ALPN;

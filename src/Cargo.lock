@@ -763,6 +763,72 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "orbinvexa"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "orbinvexa-client-core",
+ "proto",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "orbinvexa-client-core"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "proto",
+ "quinn",
+ "rustls",
+ "serde",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "orbinvexa-hub"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "clap",
+ "crypto",
+ "dashmap",
+ "proto",
+ "quinn",
+ "rand_core 0.6.4",
+ "rcgen",
+ "rustls",
+ "serde",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "orbinvexa-node"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "orbinvexa-client-core",
+ "proto",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1544,72 +1610,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vex"
-version = "0.1.0"
-dependencies = [
- "clap",
- "proto",
- "serde",
- "serde_json",
- "tokio",
- "vex-client-core",
-]
-
-[[package]]
-name = "vex-client-core"
-version = "0.1.0"
-dependencies = [
- "crypto",
- "proto",
- "quinn",
- "rustls",
- "serde",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "vex-hub"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "clap",
- "crypto",
- "dashmap",
- "proto",
- "quinn",
- "rand_core 0.6.4",
- "rcgen",
- "rustls",
- "serde",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
-name = "vex-node"
-version = "0.1.0"
-dependencies = [
- "clap",
- "proto",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "vex-client-core",
- "zeroize",
-]
 
 [[package]]
 name = "wasi"

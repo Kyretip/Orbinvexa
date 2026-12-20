@@ -12,7 +12,7 @@ use crate::adapters::console::{
 use crate::adapters::quic::framing::{
     read_control_frame, read_relay_header, write_control_frame, write_relay_header,
 };
-use crate::adapters::quic::{QuicHubServer, VEX_ALPN};
+use crate::adapters::quic::{QuicHubServer, ORBINVEXA_ALPN};
 use crate::adapters::rate_limiter::{RateLimiterConfig, TokenBucketRateLimiter};
 use crate::application::HubService;
 use crate::domain::{
@@ -36,7 +36,7 @@ fn build_test_client_endpoint(cert_der: &[u8]) -> quinn::Endpoint {
     .expect("TLS 1.3")
     .with_root_certificates(roots)
     .with_no_client_auth();
-    tls_cfg.alpn_protocols = vec![VEX_ALPN.to_vec()];
+    tls_cfg.alpn_protocols = vec![ORBINVEXA_ALPN.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .expect("quinn client crypto");

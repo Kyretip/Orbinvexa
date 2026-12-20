@@ -22,7 +22,7 @@ fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("vex_core_{tag}_{}_{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orbinvexa_core_{tag}_{}_{nanos}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     dir
 }

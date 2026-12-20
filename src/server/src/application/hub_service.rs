@@ -25,7 +25,7 @@ struct PeerEntry {
     sink: Arc<dyn PeerControlSink>,
 }
 
-/// Transport-agnostic core application service for `vex-hub`.
+/// Transport-agnostic core application service for `orbinvexa-hub`.
 pub struct HubService {
     config: SharedHubConfig,
     hasher: Arc<dyn PasswordHasherPort>,

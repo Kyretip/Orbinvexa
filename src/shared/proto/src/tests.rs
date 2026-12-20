@@ -130,7 +130,7 @@ fn e2e_msg_all_variants_roundtrip() {
         E2eMsg::FsListResponse {
             id: 2,
             entries: vec![FsEntry {
-                name: "vex.log".to_string(),
+                name: "orbinvexa.log".to_string(),
                 is_dir: false,
                 size: 4096,
                 readonly: true,

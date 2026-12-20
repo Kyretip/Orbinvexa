@@ -11,7 +11,7 @@ pub struct ChannelStatusSummary {
     pub password_protected: bool,
 }
 
-/// Point-in-time operational snapshot of `vex-hub`.
+/// Point-in-time operational snapshot of `orbinvexa-hub`.
 #[derive(Debug, Clone)]
 pub struct HubStatusSnapshot {
     pub bind_addr: SocketAddr,

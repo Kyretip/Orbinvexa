@@ -1,4 +1,4 @@
-//! `quinn` QUIC implementation of [`TransportPort`] connecting to `vex-hub`.
+//! `quinn` QUIC implementation of [`TransportPort`] connecting to `orbinvexa-hub`.
 
 use proto::{ControlMsg, PeerId, StreamType};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -13,7 +13,7 @@ use crate::domain::HubEndpointConfig;
 use crate::error::ClientError;
 use crate::ports::{BoxFuture, IncomingRelayStream, RelayStream, TransportPort};
 
-/// QUIC client adapter implementing [`TransportPort`] over `vex-hub`.
+/// QUIC client adapter implementing [`TransportPort`] over `orbinvexa-hub`.
 pub struct HubRelayTransport {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -22,7 +22,7 @@ pub struct HubRelayTransport {
 }
 
 impl HubRelayTransport {
-    /// Connects to `vex-hub`, verifies TLS pin, and opens Stream 0 for Control messages.
+    /// Connects to `orbinvexa-hub`, verifies TLS pin, and opens Stream 0 for Control messages.
     pub async fn connect(config: &HubEndpointConfig) -> Result<Arc<Self>, ClientError> {
         let client_cfg = build_quic_client_config(config.tls_pin.clone())?;
 

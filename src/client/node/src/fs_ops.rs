@@ -4,7 +4,7 @@ use proto::{E2eMsg, FsEntry};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use vex_client_core::map_io_error_code;
+use orbinvexa_client_core::map_io_error_code;
 
 /// Maximum read chunk served in a single `FsReadRequest` (4 MiB).
 const MAX_FS_READ_BYTES: u32 = 4 * 1024 * 1024;

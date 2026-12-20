@@ -1,4 +1,4 @@
-//! End-to-end cryptographic engine for VEX.
+//! End-to-end cryptographic engine for ORBINVEXA.
 //!
 //! Provides:
 //! - [`RatchetSession`]: Signal-like Double Ratchet (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)

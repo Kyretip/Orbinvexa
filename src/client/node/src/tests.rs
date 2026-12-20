@@ -42,7 +42,7 @@ async fn exec_preserves_turkish_utf8_characters() {
 
 #[test]
 fn fs_utf8_roundtrip_and_windows_file_lock_detection() {
-    let tmp_dir = std::env::temp_dir().join(format!("vex_node_test_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("orbinvexa_node_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
 
     let utf8_file = tmp_dir.join("şirket_raporu_ğüşıöç.txt");

@@ -1,4 +1,4 @@
-//! `vex` — Thin, agent-first Host CLI backed by `vex-client-core`.
+//! `orbinvexa` — Thin, agent-first Host CLI backed by `orbinvexa-client-core`.
 
 mod output;
 
@@ -9,8 +9,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use vex_client_core::{
-    ClientError, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode, VexClient,
+use orbinvexa_client_core::{
+    ClientError, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode, OrbinvexaClient,
 };
 
 use crate::output::AgentJsonOutput;
@@ -36,12 +36,12 @@ impl From<CliShell> for ShellType {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vex",
-    about = "VEX E2E encrypted remote command and file execution CLI"
+    name = "orbinvexa",
+    about = "ORBINVEXA E2E encrypted remote command and file execution CLI"
 )]
 struct Cli {
     /// Hub QUIC address (e.g. 127.0.0.1:4433).
-    #[arg(long, global = true, default_value = "127.0.0.1:4433", env = "VEX_HUB")]
+    #[arg(long, global = true, default_value = "127.0.0.1:4433", env = "ORBINVEXA_HUB")]
     hub: SocketAddr,
 
     /// TLS SNI server name.
@@ -49,11 +49,11 @@ struct Cli {
     server_name: String,
 
     /// Pin Hub self-signed TLS certificate by SHA-256 fingerprint.
-    #[arg(long, global = true, env = "VEX_PIN_SHA256")]
+    #[arg(long, global = true, env = "ORBINVEXA_PIN_SHA256")]
     pin_sha256: Option<String>,
 
     /// Pin Hub self-signed TLS certificate by BLAKE3 fingerprint.
-    #[arg(long, global = true, env = "VEX_PIN_BLAKE3")]
+    #[arg(long, global = true, env = "ORBINVEXA_PIN_BLAKE3")]
     pin_blake3: Option<String>,
 
     /// Skip TLS fingerprint verification (local dev/test only).
@@ -61,15 +61,15 @@ struct Cli {
     insecure: bool,
 
     /// Optional Host master authentication token.
-    #[arg(long, global = true, env = "VEX_HOST_TOKEN")]
+    #[arg(long, global = true, env = "ORBINVEXA_HOST_TOKEN")]
     token: Option<String>,
 
     /// Target Hub channel ID (for exec/ls/read/write/pull/push).
-    #[arg(short, long, global = true, env = "VEX_CHANNEL")]
+    #[arg(short, long, global = true, env = "ORBINVEXA_CHANNEL")]
     channel: Option<String>,
 
     /// Optional channel password (verified on Hub via Argon2id).
-    #[arg(short, long, global = true, env = "VEX_CHANNEL_PASSWORD")]
+    #[arg(short, long, global = true, env = "ORBINVEXA_CHANNEL_PASSWORD")]
     password: Option<String>,
 
     /// Target Node peer ID (auto-discovers first Node in channel when omitted).
@@ -90,7 +90,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Allocate a new blind-relay channel on `vex-hub`.
+    /// Allocate a new blind-relay channel on `orbinvexa-hub`.
     CreateChannel {
         /// Optional password hashed via Argon2id on the Hub.
         #[arg(long)]
@@ -228,7 +228,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     let started = Instant::now();
     let tls_pin = resolve_tls_pin(&cli)?;
     let endpoint_cfg = HubEndpointConfig::new(cli.hub, cli.server_name.clone(), tls_pin, cli.token);
-    let mut client = VexClient::connect_hub(endpoint_cfg).await?;
+    let mut client = OrbinvexaClient::connect_hub(endpoint_cfg).await?;
 
     let outcome = match cli.command {
         Commands::CreateChannel {
@@ -443,7 +443,7 @@ fn resolve_tls_pin(cli: &Cli) -> Result<TlsPinMode, ClientError> {
 }
 
 async fn join_and_resolve_node(
-    client: &mut VexClient,
+    client: &mut OrbinvexaClient,
     channel: Option<String>,
     password: Option<String>,
     explicit_peer: Option<u32>,
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn cli_parses_all_subcommands_with_global_json_flag() {
         let parsed = Cli::try_parse_from([
-            "vex",
+            "orbinvexa",
             "--insecure",
             "--channel",
             "ch_01",

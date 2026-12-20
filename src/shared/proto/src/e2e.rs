@@ -1,7 +1,7 @@
 //! End-to-end encrypted data messages (`E2eMsg`).
 //!
 //! These messages are encrypted exclusively between Host and Node peers.
-//! `vex-hub` NEVER decodes or observes `E2eMsg` plaintext.
+//! `orbinvexa-hub` NEVER decodes or observes `E2eMsg` plaintext.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

@@ -1,11 +1,11 @@
-//! Runtime loop connecting `vex-node` to `vex-hub` and dispatching E2E Host requests.
+//! Runtime loop connecting `orbinvexa-node` to `orbinvexa-hub` and dispatching E2E Host requests.
 
 use proto::{ControlMsg, E2eMsg, ErrorCode, PeerRole, StreamType};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
-use vex_client_core::{
-    ClientError, E2eStreamSession, HubEndpointConfig, IncomingRelayStream, VexClient,
+use orbinvexa_client_core::{
+    ClientError, E2eStreamSession, HubEndpointConfig, IncomingRelayStream, OrbinvexaClient,
     handle_incoming_transfer,
 };
 use zeroize::Zeroizing;
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::exec::execute_command;
 use crate::fs_ops::{handle_fs_list, handle_fs_read, handle_fs_write};
 
-/// Startup configuration for a `vex-node` execution agent.
+/// Startup configuration for a `orbinvexa-node` execution agent.
 pub struct NodeConfig {
     pub endpoint: HubEndpointConfig,
     pub channel_id: String,
@@ -21,13 +21,13 @@ pub struct NodeConfig {
     pub chunk_size: usize,
 }
 
-/// Connects to `vex-hub`, joins `channel_id` as `PeerRole::Node`, and serves encrypted
+/// Connects to `orbinvexa-hub`, joins `channel_id` as `PeerRole::Node`, and serves encrypted
 /// `Command` and `FileTransfer` streams until shutdown or disconnect.
 pub async fn run_node(
     config: NodeConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
-    let mut client = VexClient::connect_hub(config.endpoint).await?;
+    let mut client = OrbinvexaClient::connect_hub(config.endpoint).await?;
     let password = config
         .channel_password
         .as_ref()
@@ -40,7 +40,7 @@ pub async fn run_node(
     info!(
         channel = %handle.channel_id,
         peer_id = %handle.self_peer_id,
-        "vex-node joined channel and awaiting encrypted E2E streams"
+        "orbinvexa-node joined channel and awaiting encrypted E2E streams"
     );
 
     let transport = Arc::clone(client.transport());

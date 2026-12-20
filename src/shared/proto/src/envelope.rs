@@ -45,7 +45,7 @@ impl StreamType {
     }
 }
 
-/// Blind relay wire envelope routed by `vex-hub`.
+/// Blind relay wire envelope routed by `orbinvexa-hub`.
 ///
 /// The Hub inspects only `target_peer_id` and `stream_type` for E2E streams,
 /// never inspecting or decrypting `encrypted_payload`.

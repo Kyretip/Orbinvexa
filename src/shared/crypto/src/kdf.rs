@@ -10,10 +10,10 @@ use crate::keys::{ChainKey, MessageKey, RootKey, SecretKeyBytes};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const INITIAL_SALT: &[u8] = b"vex-e2e-initial-salt-v1";
-const INITIAL_INFO: &[u8] = b"vex-e2e-root-chain-init-v1";
-const ROOT_KDF_INFO: &[u8] = b"vex-e2e-dh-ratchet-rk-v1";
-const AEAD_SALT: &[u8] = b"vex-e2e-chacha20poly1305-v1";
+const INITIAL_SALT: &[u8] = b"orbinvexa-e2e-initial-salt-v1";
+const INITIAL_INFO: &[u8] = b"orbinvexa-e2e-root-chain-init-v1";
+const ROOT_KDF_INFO: &[u8] = b"orbinvexa-e2e-dh-ratchet-rk-v1";
+const AEAD_SALT: &[u8] = b"orbinvexa-e2e-chacha20poly1305-v1";
 
 const MSG_KEY_CONSTANT: &[u8] = &[0x01];
 const CHAIN_KEY_CONSTANT: &[u8] = &[0x02];

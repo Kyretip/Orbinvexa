@@ -1,4 +1,4 @@
-//! `vex-node` library modules (UTF-8 exec, FS primitives, and E2E runtime).
+//! `orbinvexa-node` library modules (UTF-8 exec, FS primitives, and E2E runtime).
 
 pub mod exec;
 pub mod fs_ops;

@@ -1,4 +1,4 @@
-//! UTF-8 guaranteed remote command execution engine for `vex-node`.
+//! UTF-8 guaranteed remote command execution engine for `orbinvexa-node`.
 
 use proto::{E2eMsg, ErrorCode, ShellType};
 use std::time::Instant;

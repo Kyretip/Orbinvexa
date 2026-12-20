@@ -1,4 +1,4 @@
-//! `vex-client-core` — Reusable Hexagonal client engine for VEX CLI, Node, Web, and GUI.
+//! `orbinvexa-client-core` — Reusable Hexagonal client engine for ORBINVEXA CLI, Node, Web, and GUI.
 //!
 //! Architecture:
 //! - [`domain`]: `HubEndpointConfig`, `TlsPinMode`, `ChannelHandle`, `ExecResult`, `TransferReport`
@@ -6,7 +6,7 @@
 //! - [`adapters`]: `HubRelayTransport` (`quinn` QUIC TLS 1.3 + fingerprint pinning), wire framing
 //! - [`session`]: `E2eStreamSession` (Double Ratchet per-stream encryption)
 //! - [`transfer`]: Isolated QUIC `FileTransfer` engine (256 KiB chunks, resume, BLAKE3)
-//! - [`client`]: High-level `VexClient` facade
+//! - [`client`]: High-level `OrbinvexaClient` facade
 
 pub mod adapters;
 pub mod client;
@@ -17,7 +17,7 @@ pub mod session;
 pub mod transfer;
 
 pub use adapters::HubRelayTransport;
-pub use client::VexClient;
+pub use client::OrbinvexaClient;
 pub use domain::{
     ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig, TlsPinMode,
     TransferReport,

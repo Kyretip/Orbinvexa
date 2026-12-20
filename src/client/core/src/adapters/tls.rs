@@ -12,8 +12,8 @@ use subtle::ConstantTimeEq;
 use crate::domain::TlsPinMode;
 use crate::error::ClientError;
 
-/// ALPN protocol identifier matching `vex-hub`.
-pub const VEX_ALPN: &[u8] = b"vex/1";
+/// ALPN protocol identifier matching `orbinvexa-hub`.
+pub const ORBINVEXA_ALPN: &[u8] = b"orbinvexa/1";
 
 /// QUIC client keep-alive interval matching Hub (1s).
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -100,7 +100,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-/// Builds a `quinn::ClientConfig` enforcing TLS 1.3, `vex/1` ALPN, and pin verification.
+/// Builds a `quinn::ClientConfig` enforcing TLS 1.3, `orbinvexa/1` ALPN, and pin verification.
 #[allow(deprecated)]
 pub fn build_quic_client_config(pin_mode: TlsPinMode) -> Result<quinn::ClientConfig, ClientError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -117,7 +117,7 @@ pub fn build_quic_client_config(pin_mode: TlsPinMode) -> Result<quinn::ClientCon
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    tls_cfg.alpn_protocols = vec![VEX_ALPN.to_vec()];
+    tls_cfg.alpn_protocols = vec![ORBINVEXA_ALPN.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .map_err(|err| ClientError::Tls(format!("quinn client TLS config failed: {err}")))?;

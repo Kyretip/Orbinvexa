@@ -1,8 +1,8 @@
-//! Typed error taxonomy for the VEX cryptographic layer.
+//! Typed error taxonomy for the ORBINVEXA cryptographic layer.
 
 use thiserror::Error;
 
-/// Errors returned by VEX cryptographic operations.
+/// Errors returned by ORBINVEXA cryptographic operations.
 #[derive(Debug, Error)]
 pub enum CryptoError {
     /// X25519 Diffie-Hellman produced a non-contributory (low-order / all-zero) shared secret.

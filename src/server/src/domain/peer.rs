@@ -3,7 +3,7 @@
 use proto::{ChannelId, PeerId, PeerRole};
 use std::net::IpAddr;
 
-/// Represents an active client connection managed by `vex-hub`.
+/// Represents an active client connection managed by `orbinvexa-hub`.
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub id: PeerId,

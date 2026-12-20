@@ -1,4 +1,4 @@
-//! Strong domain newtypes for the VEX protocol (lightweight DDD).
+//! Strong domain newtypes for the ORBINVEXA protocol (lightweight DDD).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

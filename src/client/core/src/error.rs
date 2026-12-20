@@ -1,9 +1,9 @@
-//! Typed error taxonomy for `vex-client-core`.
+//! Typed error taxonomy for `orbinvexa-client-core`.
 
 use proto::{ErrorCode, PeerId};
 use thiserror::Error;
 
-/// Errors returned by VEX client operations.
+/// Errors returned by ORBINVEXA client operations.
 #[derive(Debug, Error)]
 pub enum ClientError {
     /// QUIC connection or stream transport failure.

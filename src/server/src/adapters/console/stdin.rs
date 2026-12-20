@@ -99,11 +99,11 @@ pub async fn execute_console_command(
             Err(err) => (format!("Rebind failed: {err}"), false),
         },
         ConsoleCommand::Help => (
-            "Commands:\n  status               Show active bind address, peers, and channels\n  set max_peers <n>    Hot-reload global max peers per channel\n  rebind <port>        Bind new QUIC port and drain previous endpoint\n  quit | exit          Gracefully shut down vex-hub"
+            "Commands:\n  status               Show active bind address, peers, and channels\n  set max_peers <n>    Hot-reload global max peers per channel\n  rebind <port>        Bind new QUIC port and drain previous endpoint\n  quit | exit          Gracefully shut down orbinvexa-hub"
                 .to_string(),
             false,
         ),
-        ConsoleCommand::Quit => ("Shutting down vex-hub...".to_string(), true),
+        ConsoleCommand::Quit => ("Shutting down orbinvexa-hub...".to_string(), true),
     }
 }
 

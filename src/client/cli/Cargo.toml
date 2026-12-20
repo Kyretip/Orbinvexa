@@ -1,15 +1,15 @@
 [package]
-name = "vex"
+name = "orbinvexa"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "vex"
+name = "orbinvexa"
 path = "src/main.rs"
 
 [dependencies]
-vex-client-core.workspace = true
+orbinvexa-client-core.workspace = true
 proto.workspace = true
 tokio.workspace = true
 clap.workspace = true
