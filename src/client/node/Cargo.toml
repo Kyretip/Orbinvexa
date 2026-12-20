@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+name = "vex_node"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vex-node"
 path = "src/main.rs"
@@ -11,3 +15,8 @@ path = "src/main.rs"
 [dependencies]
 vex-client-core.workspace = true
 proto.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
