@@ -1,0 +1,17 @@
+[package]
+name = "orbinvexa"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "orbinvexa"
+path = "src/main.rs"
+
+[dependencies]
+orbinvexa-client-core.workspace = true
+proto.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

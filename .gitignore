@@ -1,0 +1,39 @@
+# Rust build artifacts
+/target/
+src/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is intentionally tracked because this workspace builds binaries
+# (orbinvexa-hub, orbinvexa, orbinvexa-node) and requires reproducible builds.
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary, log & local env files
+*.tmp
+*.temp
+*.log
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+.env.*
+!.env.example
+
+# Local secrets & test keys
+*.pem
+*.key
+*.p12
+*.pfx
