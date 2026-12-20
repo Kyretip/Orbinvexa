@@ -28,6 +28,10 @@ struct CliArgs {
     #[arg(short, long, env = "ORBINVEXA_CHANNEL_PASSWORD")]
     password: Option<String>,
 
+    /// Optional initial Hub access password (when Hub requires hub_auth).
+    #[arg(long, env = "ORBINVEXA_HUB_PASSWORD")]
+    hub_password: Option<String>,
+
     /// Pin Hub self-signed TLS certificate by SHA-256 fingerprint.
     #[arg(long, env = "ORBINVEXA_PIN_SHA256")]
     pin_sha256: Option<String>,
@@ -68,7 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let node_cfg = NodeConfig {
-        endpoint: HubEndpointConfig::new(args.hub, args.server_name, tls_pin, None),
+        endpoint: HubEndpointConfig::new(args.hub, args.server_name, tls_pin, None)
+            .with_hub_password(args.hub_password),
         channel_id: args.channel,
         channel_password: args.password.map(Zeroizing::new),
         chunk_size: args.chunk_size,

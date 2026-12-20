@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use orbinvexa_client_core::{
-    ClientError, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode, OrbinvexaClient,
+    ClientError, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, OrbinvexaClient, TlsPinMode,
 };
 
 use crate::output::AgentJsonOutput;
@@ -63,6 +63,10 @@ struct Cli {
     /// Optional Host master authentication token.
     #[arg(long, global = true, env = "ORBINVEXA_HOST_TOKEN")]
     token: Option<String>,
+
+    /// Optional initial Hub access password (when Hub requires hub_auth).
+    #[arg(long, global = true, env = "ORBINVEXA_HUB_PASSWORD")]
+    hub_password: Option<String>,
 
     /// Target Hub channel ID (for exec/ls/read/write/pull/push).
     #[arg(short, long, global = true, env = "ORBINVEXA_CHANNEL")]
@@ -227,7 +231,8 @@ async fn main() -> ExitCode {
 async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     let started = Instant::now();
     let tls_pin = resolve_tls_pin(&cli)?;
-    let endpoint_cfg = HubEndpointConfig::new(cli.hub, cli.server_name.clone(), tls_pin, cli.token);
+    let endpoint_cfg = HubEndpointConfig::new(cli.hub, cli.server_name.clone(), tls_pin, cli.token)
+        .with_hub_password(cli.hub_password);
     let mut client = OrbinvexaClient::connect_hub(endpoint_cfg).await?;
 
     let outcome = match cli.command {

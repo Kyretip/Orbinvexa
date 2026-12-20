@@ -57,8 +57,12 @@ fn control_msg_all_variants_roundtrip() {
     let messages = vec![
         ControlMsg::AuthRequest {
             token: Some("host-secret-token".to_string()),
+            hub_password: Some("hub-entry-secret".to_string()),
         },
-        ControlMsg::AuthRequest { token: None },
+        ControlMsg::AuthRequest {
+            token: None,
+            hub_password: None,
+        },
         ControlMsg::AuthResponse {
             authenticated: true,
             peer_id: Some(12),
@@ -197,7 +201,10 @@ fn codec_enforces_size_limit_and_rejects_trailing_bytes() {
     };
     assert!(small_codec.encode(&big_msg).is_err());
 
-    let msg = ControlMsg::AuthRequest { token: None };
+    let msg = ControlMsg::AuthRequest {
+        token: None,
+        hub_password: None,
+    };
     let mut bytes = encode_control(&msg).expect("encode");
     bytes.push(0xFF);
     assert!(matches!(decode_control(&bytes), Err(ProtoError::Deserialize(_))));

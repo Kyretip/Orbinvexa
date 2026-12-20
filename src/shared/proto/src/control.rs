@@ -20,8 +20,11 @@ pub enum PeerRole {
 /// Control-plane messages exchanged between Clients and `orbinvexa-hub`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMsg {
-    /// Initial authentication request (optional Host authorization token).
-    AuthRequest { token: Option<String> },
+    /// Initial authentication request (optional Host authorization token and Hub access password).
+    AuthRequest {
+        token: Option<String>,
+        hub_password: Option<String>,
+    },
 
     /// Hub authentication decision.
     AuthResponse {
@@ -69,9 +72,13 @@ pub enum ControlMsg {
 impl fmt::Debug for ControlMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AuthRequest { token } => f
+            Self::AuthRequest {
+                token,
+                hub_password,
+            } => f
                 .debug_struct("AuthRequest")
                 .field("has_token", &token.is_some())
+                .field("has_hub_password", &hub_password.is_some())
                 .finish(),
             Self::AuthResponse {
                 authenticated,

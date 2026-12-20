@@ -20,13 +20,14 @@ pub enum TlsPinMode {
     InsecureSkipVerify,
 }
 
-/// Connection configuration targeting a `orbinvexa-hub` endpoint.
+/// Connection configuration targeting an `orbinvexa-hub` endpoint.
 #[derive(Clone)]
 pub struct HubEndpointConfig {
     pub hub_addr: SocketAddr,
     pub server_name: String,
     pub tls_pin: TlsPinMode,
     pub auth_token: Option<Zeroizing<String>>,
+    pub hub_password: Option<Zeroizing<String>>,
 }
 
 impl HubEndpointConfig {
@@ -42,7 +43,14 @@ impl HubEndpointConfig {
             server_name: server_name.into(),
             tls_pin,
             auth_token: auth_token.map(Zeroizing::new),
+            hub_password: None,
         }
+    }
+
+    /// Attaches an optional initial Hub access password (`--hub-password`).
+    pub fn with_hub_password(mut self, hub_password: Option<String>) -> Self {
+        self.hub_password = hub_password.map(Zeroizing::new);
+        self
     }
 }
 
@@ -53,6 +61,7 @@ impl fmt::Debug for HubEndpointConfig {
             .field("server_name", &self.server_name)
             .field("tls_pin", &self.tls_pin)
             .field("has_auth_token", &self.auth_token.is_some())
+            .field("has_hub_password", &self.hub_password.is_some())
             .finish()
     }
 }

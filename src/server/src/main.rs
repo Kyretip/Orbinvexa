@@ -11,9 +11,9 @@ use tracing_subscriber::EnvFilter;
 
 use orbinvexa_hub::adapters::console::run_stdin_console;
 use orbinvexa_hub::adapters::quic::QuicHubServer;
-use orbinvexa_hub::adapters::rate_limiter::TokenBucketRateLimiter;
+use orbinvexa_hub::adapters::rate_limiter::{RateLimiterConfig, TokenBucketRateLimiter};
 use orbinvexa_hub::application::HubService;
-use orbinvexa_hub::domain::{HubConfig, HubFileConfig, SharedHubConfig};
+use orbinvexa_hub::domain::{HubCliOverrides, HubConfig, HubFileConfig, SharedHubConfig};
 use orbinvexa_hub::ports::RelayEndpointPort;
 
 #[derive(Debug, Parser)]
@@ -39,13 +39,41 @@ struct CliArgs {
     #[arg(long)]
     max_peers_per_channel: Option<u16>,
 
-    /// Require Host master token authentication before creating channels.
+    /// Require Host master token authentication before creating channels (default: true).
     #[arg(long)]
     require_host_auth: Option<bool>,
 
-    /// Master token for Host authentication (overrides hub.toml).
+    /// Master token for Host authentication (auto-generated if omitted and require_host_auth=true).
     #[arg(long, env = "ORBINVEXA_HOST_MASTER_TOKEN")]
     host_master_token: Option<String>,
+
+    /// Require an initial Hub access password for all connecting peers (Host and Node).
+    #[arg(long)]
+    require_hub_auth: Option<bool>,
+
+    /// Initial Hub access password (hashed with Argon2id in RAM; plaintext is scrubbed).
+    #[arg(long, env = "ORBINVEXA_HUB_PASSWORD")]
+    hub_password: Option<String>,
+
+    /// Trusted local LAN mode: disables both Host Auth and Hub Auth (prints warning banner).
+    #[arg(long, default_value_t = false)]
+    local_open: bool,
+
+    /// IP Token Bucket burst capacity (default: 30.0).
+    #[arg(long)]
+    rate_limit_capacity: Option<f64>,
+
+    /// IP Token Bucket refill rate in tokens/sec (default: 6.0).
+    #[arg(long)]
+    rate_limit_refill_per_sec: Option<f64>,
+
+    /// Failed auth attempts per IP before silent drop (default: 5).
+    #[arg(long)]
+    rate_limit_max_auth_strikes: Option<u32>,
+
+    /// Silent-drop ban duration in seconds (default: 30).
+    #[arg(long)]
+    rate_limit_ban_secs: Option<u64>,
 }
 
 #[tokio::main]
@@ -70,19 +98,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let hasher = Arc::new(Argon2idHasher::new());
+
     let hub_config = HubConfig::from_layers(
         file_cfg,
-        args.bind_ip,
-        args.bind_port,
-        args.max_total_connections,
-        args.max_peers_per_channel,
-        args.require_host_auth,
-        args.host_master_token,
+        HubCliOverrides {
+            bind_ip: args.bind_ip,
+            bind_port: args.bind_port,
+            max_total_connections: args.max_total_connections,
+            max_peers_per_channel: args.max_peers_per_channel,
+            require_host_auth: args.require_host_auth,
+            host_master_token: args.host_master_token,
+            require_hub_auth: args.require_hub_auth,
+            hub_password: args.hub_password,
+            local_open: args.local_open,
+            rate_limit_capacity: args.rate_limit_capacity,
+            rate_limit_refill_per_sec: args.rate_limit_refill_per_sec,
+            rate_limit_max_auth_strikes: args.rate_limit_max_auth_strikes,
+            rate_limit_ban_secs: args.rate_limit_ban_secs,
+        },
+        hasher.as_ref(),
     )?;
 
-    let shared_cfg = SharedHubConfig::new(hub_config);
-    let hasher = Arc::new(Argon2idHasher::new());
-    let rate_limiter = Arc::new(TokenBucketRateLimiter::with_defaults());
+    let rate_cfg = RateLimiterConfig::from_hub_config(&hub_config);
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::new(rate_cfg));
+    let shared_cfg = SharedHubConfig::new(hub_config.clone());
     let hub_service = Arc::new(HubService::new(shared_cfg, hasher, rate_limiter));
 
     let san = vec!["localhost".to_string(), "127.0.0.1".to_string()];
@@ -94,7 +134,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(" Listen Addr : {}", quic_server.active_addr());
     println!(" TLS SHA-256 : {}", cert_info.sha256_fingerprint);
     println!(" TLS BLAKE3  : {}", cert_info.blake3_fingerprint);
-    println!(" Console     : status | set max_peers <n> | rebind <port> | quit");
+    if hub_config.auto_generated_master_token
+        && let Some(token) = hub_config.host_master_token.as_ref()
+    {
+        println!(" Master Token: {} (auto-generated)", token.reveal_for_banner());
+    }
+    println!(
+        " Auth Policy : host_auth={} | hub_auth={}",
+        hub_config.require_host_auth, hub_config.require_hub_auth
+    );
+    println!(
+        " Rate Limit  : capacity={} | refill={}/s | strikes={} | ban={}s",
+        hub_config.rate_limit_capacity,
+        hub_config.rate_limit_refill_per_sec,
+        hub_config.rate_limit_max_auth_strikes,
+        hub_config.rate_limit_ban_secs
+    );
+    if hub_config.local_open {
+        println!(" [WARNING]   : --local-open ACTIVE (Host Auth & Hub Auth DISABLED — trusted LAN only!)");
+    }
+    println!(" Console     : status | set max_peers <n> | set rate_limit <cap> <refill> | rebind <port> | quit");
     println!("============================================================");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

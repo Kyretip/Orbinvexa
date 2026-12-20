@@ -6,6 +6,6 @@ pub mod peer;
 pub mod status;
 
 pub use channel::{Channel, ChannelPasswordHash, ChannelRules};
-pub use config::{HubConfig, HubFileConfig, MasterToken, SharedHubConfig};
+pub use config::{HubCliOverrides, HubConfig, HubFileConfig, MasterToken, SharedHubConfig};
 pub use peer::Peer;
 pub use status::{ChannelStatusSummary, HubStatusSnapshot};
