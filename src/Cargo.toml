@@ -38,3 +38,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

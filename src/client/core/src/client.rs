@@ -17,8 +17,8 @@ use crate::ports::TransportPort;
 use crate::session::E2eStreamSession;
 use crate::transfer::{pull_file_over_session, push_file_over_session};
 
-/// Reusable ORBINVEXA Host client orchestrating Hub control-plane, Double Ratchet command sessions,
-/// and isolated file transfer streams.
+/// Reusable ORBINVEXA Host/Node client orchestrating Hub control-plane, Double Ratchet
+/// command sessions, and isolated file transfer streams.
 pub struct OrbinvexaClient {
     transport: Arc<dyn TransportPort>,
     channel: Option<ChannelHandle>,
@@ -28,17 +28,20 @@ pub struct OrbinvexaClient {
 }
 
 impl OrbinvexaClient {
-    /// Connects to a `orbinvexa-hub` over QUIC TLS 1.3 and authenticates if `auth_token` is configured.
+    /// Connects to an `orbinvexa-hub` over QUIC TLS 1.3 and authenticates if `auth_token`
+    /// or `hub_password` is configured.
     pub async fn connect_hub(config: HubEndpointConfig) -> Result<Self, ClientError> {
         let transport: Arc<dyn TransportPort> = HubRelayTransport::connect(&config).await?;
         let client = Self::with_transport(transport);
-        if let Some(token) = &config.auth_token {
-            client.authenticate(Some(token.as_str().to_string())).await?;
+        if config.auth_token.is_some() || config.hub_password.is_some() {
+            let token = config.auth_token.as_ref().map(|t| t.as_str().to_string());
+            let hub_pw = config.hub_password.as_ref().map(|p| p.as_str().to_string());
+            client.authenticate(token, hub_pw).await?;
         }
         Ok(client)
     }
 
-    /// Constructs a `OrbinvexaClient` backed by any Hexagonal [`TransportPort`].
+    /// Constructs an `OrbinvexaClient` backed by any Hexagonal [`TransportPort`].
     pub fn with_transport(transport: Arc<dyn TransportPort>) -> Self {
         Self {
             transport,
@@ -61,15 +64,23 @@ impl OrbinvexaClient {
         self.channel.as_ref()
     }
 
-    /// Sends `ControlMsg::AuthRequest` to the Hub and verifies authentication.
-    pub async fn authenticate(&self, mut token: Option<String>) -> Result<PeerId, ClientError> {
+    /// Sends `ControlMsg::AuthRequest` (Host token and/or Hub access password) and verifies result.
+    pub async fn authenticate(
+        &self,
+        mut token: Option<String>,
+        mut hub_password: Option<String>,
+    ) -> Result<PeerId, ClientError> {
         self.transport
             .send_control(ControlMsg::AuthRequest {
                 token: token.clone(),
+                hub_password: hub_password.clone(),
             })
             .await?;
         if let Some(ref mut t) = token {
             t.zeroize();
+        }
+        if let Some(ref mut p) = hub_password {
+            p.zeroize();
         }
 
         match self.transport.recv_control().await? {
@@ -160,10 +171,10 @@ impl OrbinvexaClient {
             p.zeroize();
         }
 
-        let mut known_peers = Vec::new();
-        let self_peer_id: PeerId;
+        let mut known_peers: Vec<(PeerId, PeerRole)> = Vec::new();
 
-        // Hub emits PeerJoined for every pre-existing peer first, followed by our own PeerJoined.
+        // Hub emits PeerJoined for pre-existing peers (sorted ascending by PeerId),
+        // followed by our own PeerJoined reply last.
         loop {
             match self.transport.recv_control().await? {
                 Some(ControlMsg::PeerJoined {
@@ -172,37 +183,39 @@ impl OrbinvexaClient {
                     role: joined_role,
                 }) => {
                     let pid = PeerId::new(peer_id);
-                    if ch == channel_id && joined_role == role && known_peers.iter().all(|(id, _)| *id != pid) {
-                        // Distinguish self vs existing peer of same role: Hub pushes existing peers
-                        // asynchronously via sink and sends our own PeerJoined last as the reply.
-                        // Wait briefly? Actually on the Hub, existing peers are queued into ctrl_tx
-                        // BEFORE our own PeerJoined reply is sent, so our own PeerJoined is ALWAYS
-                        // the last message in the burst when `joined_role == role`.
-                        // If there's another peer of the same role, we still record all prior peers.
-                        self_peer_id = pid;
-                        // Drain any immediately buffered PeerJoined? No — Hub pushes all existing
-                        // peers BEFORE sending our reply, so seeing our role terminates the burst
-                        // unless an existing peer ALSO had the same role!
-                        // Let's handle multi-Host cleanly: drain with a tiny 20ms window to catch
-                        // the trailing self PeerJoined if multiple peers share `role`.
-                        let mut final_self = self_peer_id;
-                        while let Ok(Ok(Some(ControlMsg::PeerJoined {
-                            peer_id: next_id,
-                            role: next_role,
-                            ..
-                        }))) = tokio::time::timeout(
+                    if ch == channel_id && joined_role == role {
+                        let mut final_self = pid;
+                        while let Ok(Ok(Some(msg))) = tokio::time::timeout(
                             Duration::from_millis(20),
                             self.transport.recv_control(),
                         )
                         .await
                         {
-                            known_peers.push((final_self, joined_role));
-                            if next_role == role {
-                                final_self = PeerId::new(next_id);
-                            } else {
-                                known_peers.push((PeerId::new(next_id), next_role));
+                            match msg {
+                                ControlMsg::PeerJoined {
+                                    peer_id: next_id,
+                                    role: next_role,
+                                    ..
+                                } => {
+                                    let next_pid = PeerId::new(next_id);
+                                    if next_role == role {
+                                        if known_peers.iter().all(|(id, _)| *id != final_self) {
+                                            known_peers.push((final_self, joined_role));
+                                        }
+                                        final_self = next_pid;
+                                    } else if known_peers.iter().all(|(id, _)| *id != next_pid) {
+                                        known_peers.push((next_pid, next_role));
+                                    }
+                                }
+                                ControlMsg::PeerDisconnected { peer_id: disc_id, .. } => {
+                                    let disc_pid = PeerId::new(disc_id);
+                                    known_peers.retain(|(id, _)| *id != disc_pid);
+                                }
+                                _ => {}
                             }
                         }
+
+                        known_peers.retain(|(id, _)| *id != final_self);
                         let handle = ChannelHandle {
                             channel_id,
                             self_peer_id: final_self,
@@ -212,9 +225,13 @@ impl OrbinvexaClient {
                         };
                         self.channel = Some(handle.clone());
                         return Ok(handle);
-                    } else {
+                    } else if known_peers.iter().all(|(id, _)| *id != pid) {
                         known_peers.push((pid, joined_role));
                     }
+                }
+                Some(ControlMsg::PeerDisconnected { peer_id: disc_id, .. }) => {
+                    let disc_pid = PeerId::new(disc_id);
+                    known_peers.retain(|(id, _)| *id != disc_pid);
                 }
                 Some(ControlMsg::Error { code, msg }) => {
                     return Err(ClientError::Remote { code, msg });
@@ -228,16 +245,17 @@ impl OrbinvexaClient {
         }
     }
 
-    /// Returns the first known peer matching `expected_role`, or waits on Stream 0 up to `timeout`.
+    /// Selects the **most recently joined** active peer matching `expected_role`
+    /// (highest monotonic `PeerId`), or waits on Stream 0 up to `timeout`.
     pub async fn resolve_or_wait_peer(
         &mut self,
         expected_role: PeerRole,
         timeout: Duration,
     ) -> Result<PeerId, ClientError> {
         if let Some(ch) = &self.channel
-            && let Some((pid, _)) = ch.known_peers.iter().find(|(_, r)| *r == expected_role)
+            && let Some(pid) = select_latest_active_peer(&ch.known_peers, expected_role)
         {
-            return Ok(*pid);
+            return Ok(pid);
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -249,11 +267,19 @@ impl OrbinvexaClient {
             match tokio::time::timeout(remaining, self.transport.recv_control()).await {
                 Ok(Ok(Some(ControlMsg::PeerJoined { peer_id, role, .. }))) => {
                     let pid = PeerId::new(peer_id);
-                    if let Some(ch) = &mut self.channel {
+                    if let Some(ch) = &mut self.channel
+                        && ch.known_peers.iter().all(|(id, _)| *id != pid)
+                    {
                         ch.known_peers.push((pid, role));
                     }
                     if role == expected_role {
                         return Ok(pid);
+                    }
+                }
+                Ok(Ok(Some(ControlMsg::PeerDisconnected { peer_id, .. }))) => {
+                    let disc_pid = PeerId::new(peer_id);
+                    if let Some(ch) = &mut self.channel {
+                        ch.known_peers.retain(|(id, _)| *id != disc_pid);
                     }
                 }
                 Ok(Ok(Some(ControlMsg::Error { code, msg }))) => {
@@ -261,7 +287,7 @@ impl OrbinvexaClient {
                 }
                 Ok(Ok(Some(_))) => continue,
                 Ok(Ok(None)) => {
-                    return Err(ClientError::Transport(
+                    return Err(ClientError::PeerDisconnected(
                         "hub control stream closed while waiting for peer".to_string(),
                     ));
                 }
@@ -304,6 +330,9 @@ impl OrbinvexaClient {
                 duration_ms,
             }),
             Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+            None => Err(ClientError::PeerDisconnected(format!(
+                "peer {target} disconnected during exec"
+            ))),
             other => Err(ClientError::Transport(format!(
                 "unexpected exec response: {other:?}"
             ))),
@@ -319,6 +348,9 @@ impl OrbinvexaClient {
         match session.recv_msg().await? {
             Some(E2eMsg::FsListResponse { entries, .. }) => Ok(entries),
             Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+            None => Err(ClientError::PeerDisconnected(format!(
+                "peer {target} disconnected during fs_ls"
+            ))),
             other => Err(ClientError::Transport(format!(
                 "unexpected fs_ls response: {other:?}"
             ))),
@@ -347,6 +379,9 @@ impl OrbinvexaClient {
         match session.recv_msg().await? {
             Some(E2eMsg::FsReadResponse { data, eof, .. }) => Ok((data, eof)),
             Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+            None => Err(ClientError::PeerDisconnected(format!(
+                "peer {target} disconnected during fs_read"
+            ))),
             other => Err(ClientError::Transport(format!(
                 "unexpected fs_read response: {other:?}"
             ))),
@@ -375,6 +410,9 @@ impl OrbinvexaClient {
         match session.recv_msg().await? {
             Some(E2eMsg::FsWriteResponse { bytes_written, .. }) => Ok(bytes_written),
             Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+            None => Err(ClientError::PeerDisconnected(format!(
+                "peer {target} disconnected during fs_write"
+            ))),
             other => Err(ClientError::Transport(format!(
                 "unexpected fs_write response: {other:?}"
             ))),
@@ -446,4 +484,16 @@ impl OrbinvexaClient {
     fn next_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+/// Picks the most recently joined active peer for `expected_role` (highest `PeerId`).
+pub(crate) fn select_latest_active_peer(
+    known_peers: &[(PeerId, PeerRole)],
+    expected_role: PeerRole,
+) -> Option<PeerId> {
+    known_peers
+        .iter()
+        .filter(|(_, role)| *role == expected_role)
+        .map(|(pid, _)| *pid)
+        .max_by_key(|pid| pid.as_u32())
 }

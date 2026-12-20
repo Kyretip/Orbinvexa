@@ -22,7 +22,7 @@ pub use domain::{
     ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig, TlsPinMode,
     TransferReport,
 };
-pub use error::{ClientError, map_io_error_code};
+pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
 pub use session::E2eStreamSession;
 pub use transfer::{handle_incoming_transfer, hash_local_file};

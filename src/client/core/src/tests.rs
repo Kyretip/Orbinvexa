@@ -1,7 +1,9 @@
-use proto::{E2eMsg, PeerId, StreamType};
+use proto::{E2eMsg, ErrorCode, PeerId, PeerRole, StreamType};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::client::select_latest_active_peer;
+use crate::error::classify_stream_io_error;
 use crate::ports::RelayStream;
 use crate::session::E2eStreamSession;
 use crate::transfer::{
@@ -168,4 +170,59 @@ async fn push_and_pull_support_256kb_chunks_resume_and_blake3() {
     assert_eq!(pulled_hash, src_hash);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_latest_active_peer_prefers_most_recent_node() {
+    let peers = vec![
+        (PeerId::new(1), PeerRole::Host),
+        (PeerId::new(2), PeerRole::Node), // older / ghost node
+        (PeerId::new(5), PeerRole::Node), // newest active node
+        (PeerId::new(3), PeerRole::Node), // intermediate node
+    ];
+    assert_eq!(
+        select_latest_active_peer(&peers, PeerRole::Node),
+        Some(PeerId::new(5))
+    );
+    assert_eq!(
+        select_latest_active_peer(&peers, PeerRole::Host),
+        Some(PeerId::new(1))
+    );
+}
+
+#[test]
+fn stream_disconnect_errors_map_to_peer_disconnected() {
+    let stopped = std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "sending stopped by peer: error 0",
+    );
+    assert_eq!(
+        classify_stream_io_error(stopped).error_code(),
+        ErrorCode::PeerDisconnected
+    );
+
+    let reset_target = std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "stream reset by peer: error 4",
+    );
+    assert_eq!(
+        classify_stream_io_error(reset_target).error_code(),
+        ErrorCode::PeerDisconnected
+    );
+
+    let broken = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe");
+    assert_eq!(
+        classify_stream_io_error(broken).error_code(),
+        ErrorCode::PeerDisconnected
+    );
+
+    // Cross-channel denial (error 3) must NOT be misclassified as PeerDisconnected
+    let cross_channel = std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "stream reset by peer: error 3",
+    );
+    assert_ne!(
+        classify_stream_io_error(cross_channel).error_code(),
+        ErrorCode::PeerDisconnected
+    );
 }

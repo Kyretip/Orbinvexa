@@ -30,6 +30,10 @@ pub enum ClientError {
     #[error("peer {0} not found in channel")]
     PeerNotFound(PeerId),
 
+    /// Remote peer disconnected or its relayed stream was torn down mid-operation.
+    #[error("peer disconnected: {0}")]
+    PeerDisconnected(String),
+
     /// File transfer BLAKE3 verification failed.
     #[error("file integrity mismatch: expected {expected}, actual {actual}")]
     IntegrityMismatch { expected: String, actual: String },
@@ -53,6 +57,7 @@ impl ClientError {
         match self {
             Self::Remote { code, .. } => *code,
             Self::PeerNotFound(_) => ErrorCode::PeerNotFound,
+            Self::PeerDisconnected(_) => ErrorCode::PeerDisconnected,
             Self::Crypto(_) | Self::IntegrityMismatch { .. } => ErrorCode::CryptoError,
             Self::Timeout => ErrorCode::Timeout,
             Self::InvalidArgument(_) => ErrorCode::InvalidMessage,
@@ -77,5 +82,37 @@ pub fn map_io_error_code(err: &std::io::Error) -> ErrorCode {
         std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
         std::io::ErrorKind::ResourceBusy => ErrorCode::FileLocked,
         _ => ErrorCode::InternalError,
+    }
+}
+
+/// Classifies an I/O error occurring on an active blind-relayed E2E QUIC stream.
+///
+/// Distinguishes peer drop / mid-flight stream teardown (`PeerDisconnected`)
+/// from cross-channel route denials (`stream reset by peer: error 3`) and local errors.
+pub fn classify_stream_io_error(err: std::io::Error) -> ClientError {
+    let msg = err.to_string();
+
+    // Hub reset code 3 specifically signals unauthorized cross-channel routing denial.
+    if msg.contains("stream reset by peer: error 3") || msg.contains("stopped by peer: error 3") {
+        return ClientError::Io(err);
+    }
+
+    let is_peer_drop = matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    ) || msg.contains("sending stopped by peer")
+        || msg.contains("stopped by peer")
+        || msg.contains("stream reset by peer: error 0")
+        || msg.contains("stream reset by peer: error 4")
+        || msg.contains("stream reset by peer: error 5")
+        || msg.contains("stream reset by peer: error 6");
+
+    if is_peer_drop {
+        ClientError::PeerDisconnected(msg)
+    } else {
+        ClientError::Io(err)
     }
 }

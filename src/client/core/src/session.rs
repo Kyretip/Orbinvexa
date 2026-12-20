@@ -43,7 +43,11 @@ impl E2eStreamSession {
 
         let ack = read_handshake_frame(&mut stream.recv)
             .await?
-            .ok_or_else(|| ClientError::Transport("peer closed stream during E2E handshake".to_string()))?;
+            .ok_or_else(|| {
+                ClientError::PeerDisconnected(
+                    "peer closed stream during E2E handshake".to_string(),
+                )
+            })?;
 
         let remote_pub = match ack {
             E2eMsg::HandshakeAck { public_key } => PublicKeyBytes::new(public_key),

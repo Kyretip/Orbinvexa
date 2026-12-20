@@ -182,6 +182,11 @@ pub async fn pull_file_over_session(
             Some(E2eMsg::Error { code, msg, .. }) => {
                 return Err(ClientError::Remote { code, msg });
             }
+            None => {
+                return Err(ClientError::PeerDisconnected(
+                    "remote peer disconnected during file pull".to_string(),
+                ));
+            }
             other => {
                 return Err(ClientError::Transport(format!(
                     "unexpected message during file pull: {other:?}"
@@ -457,6 +462,9 @@ async fn expect_file_ack(session: &mut E2eStreamSession) -> Result<(u64, bool), 
             verified,
         }) => Ok((next_offset, verified)),
         Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+        None => Err(ClientError::PeerDisconnected(
+            "remote peer disconnected while awaiting FileAck".to_string(),
+        )),
         other => Err(ClientError::Transport(format!(
             "expected FileAck, got {other:?}"
         ))),

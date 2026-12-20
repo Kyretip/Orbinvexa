@@ -7,7 +7,7 @@ use proto::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::error::ClientError;
+use crate::error::{ClientError, classify_stream_io_error};
 
 /// Maximum Hub control-plane frame size (64 KiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
@@ -67,14 +67,14 @@ pub async fn write_handshake_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), ClientError> {
     let codec = BincodeCodec::with_limit(4096);
     let payload = codec.encode(msg)?;
-    write_len_prefixed(writer, &payload).await
+    write_relay_len_prefixed(writer, &payload).await
 }
 
 /// Reads an unencrypted handshake [`E2eMsg`] frame (`HandshakeInit` / `HandshakeAck`).
 pub async fn read_handshake_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<E2eMsg>, ClientError> {
-    let Some(payload) = read_len_prefixed(reader, 4096).await? else {
+    let Some(payload) = read_relay_len_prefixed(reader, 4096).await? else {
         return Ok(None);
     };
     let codec = BincodeCodec::with_limit(4096);
@@ -87,17 +87,62 @@ pub async fn write_encrypted_frame<W: AsyncWrite + Unpin>(
     msg: &EncryptedMessage,
 ) -> Result<(), ClientError> {
     let wire = msg.to_bytes();
-    write_len_prefixed(writer, &wire).await
+    write_relay_len_prefixed(writer, &wire).await
 }
 
 /// Reads a length-prefixed Double Ratchet [`EncryptedMessage`] frame.
 pub async fn read_encrypted_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<EncryptedMessage>, ClientError> {
-    let Some(wire) = read_len_prefixed(reader, MAX_E2E_FRAME_BYTES).await? else {
+    let Some(wire) = read_relay_len_prefixed(reader, MAX_E2E_FRAME_BYTES).await? else {
         return Ok(None);
     };
     Ok(Some(EncryptedMessage::from_bytes(&wire)?))
+}
+
+async fn write_relay_len_prefixed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), ClientError> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| ClientError::Transport("frame exceeds u32 length".to_string()))?;
+    writer
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(classify_stream_io_error)?;
+    writer
+        .write_all(payload)
+        .await
+        .map_err(classify_stream_io_error)?;
+    writer.flush().await.map_err(classify_stream_io_error)?;
+    Ok(())
+}
+
+async fn read_relay_len_prefixed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ClientError> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(classify_stream_io_error(err)),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(ClientError::Proto(proto::ProtoError::PayloadTooLarge {
+            actual: len,
+            limit: max_bytes,
+        }));
+    }
+
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(classify_stream_io_error)?;
+    Ok(Some(payload))
 }
 
 async fn write_len_prefixed<W: AsyncWrite + Unpin>(
