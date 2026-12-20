@@ -8,18 +8,27 @@ use std::net::IpAddr;
 pub struct Peer {
     pub id: PeerId,
     pub remote_ip: IpAddr,
-    pub authenticated: bool,
+    /// Passed initial Hub access password check (or `require_hub_auth == false`).
+    pub hub_authenticated: bool,
+    /// Passed Host master token check (or `require_host_auth == false`).
+    pub host_authenticated: bool,
     pub channel_id: Option<ChannelId>,
     pub role: Option<PeerRole>,
 }
 
 impl Peer {
     /// Creates a newly connected peer record.
-    pub fn new(id: PeerId, remote_ip: IpAddr, authenticated: bool) -> Self {
+    pub fn new(
+        id: PeerId,
+        remote_ip: IpAddr,
+        hub_authenticated: bool,
+        host_authenticated: bool,
+    ) -> Self {
         Self {
             id,
             remote_ip,
-            authenticated,
+            hub_authenticated,
+            host_authenticated,
             channel_id: None,
             role: None,
         }

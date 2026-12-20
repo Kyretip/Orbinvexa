@@ -1,4 +1,4 @@
-//! Stdin hot-reload console supporting `status`, `set max_peers <n>`, and `rebind <port>`.
+//! Stdin hot-reload console supporting `status`, `set max_peers <n>`, `set rate_limit <cap> <refill>`, and `rebind <port>`.
 
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -8,12 +8,14 @@ use crate::application::HubService;
 use crate::ports::RelayEndpointPort;
 
 /// Parsed operator console command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConsoleCommand {
-    /// Display active connections, limits, and channels.
+    /// Display active connections, limits, rate-limit settings, and channels.
     Status,
     /// Hot-reload global `max_peers_per_channel` via `ArcSwap`.
     SetMaxPeers(u16),
+    /// Hot-reload IP Token Bucket `capacity` and `refill_per_sec` via `ArcSwap`.
+    SetRateLimit { capacity: f64, refill_per_sec: f64 },
     /// Bind a new QUIC endpoint on `port` and drain the previous one gracefully.
     Rebind(u16),
     /// Print supported console commands.
@@ -39,6 +41,18 @@ pub fn parse_console_command(line: &str) -> Result<Option<ConsoleCommand>, Strin
                 .map_err(|_| format!("invalid u16 value for max_peers: '{}'", parts[2]))?;
             Ok(Some(ConsoleCommand::SetMaxPeers(value)))
         }
+        "set" if parts.len() == 4 && parts[1] == "rate_limit" => {
+            let capacity = parts[2]
+                .parse::<f64>()
+                .map_err(|_| format!("invalid f64 value for capacity: '{}'", parts[2]))?;
+            let refill_per_sec = parts[3]
+                .parse::<f64>()
+                .map_err(|_| format!("invalid f64 value for refill_per_sec: '{}'", parts[3]))?;
+            Ok(Some(ConsoleCommand::SetRateLimit {
+                capacity,
+                refill_per_sec,
+            }))
+        }
         "rebind" if parts.len() == 2 => {
             let port = parts[1]
                 .parse::<u16>()
@@ -62,11 +76,15 @@ pub async fn execute_console_command(
         ConsoleCommand::Status => {
             let snap = hub.status_snapshot(endpoint.active_addr());
             let mut out = format!(
-                "Hub Status:\n  Active Bind : {}\n  Connections : {}/{}\n  Global Limit: {} peers/channel\n  Channels    : {}",
+                "Hub Status:\n  Active Bind : {}\n  Connections : {}/{}\n  Global Limit: {} peers/channel\n  Auth Policy : host_auth={} hub_auth={}\n  Rate Limit  : capacity={} refill={}/s\n  Channels    : {}",
                 snap.bind_addr,
                 snap.active_connections,
                 snap.max_total_connections,
                 snap.global_max_peers_per_channel,
+                snap.require_host_auth,
+                snap.require_hub_auth,
+                snap.rate_limit_capacity,
+                snap.rate_limit_refill_per_sec,
                 snap.channels.len()
             );
             for ch in snap.channels {
@@ -89,6 +107,16 @@ pub async fn execute_console_command(
             ),
             Err(err) => (format!("Error: {err}"), false),
         },
+        ConsoleCommand::SetRateLimit {
+            capacity,
+            refill_per_sec,
+        } => match hub.set_rate_limit(capacity, refill_per_sec) {
+            Ok((cap, refill)) => (
+                format!("Updated rate_limit to capacity={cap}, refill={refill}/s."),
+                false,
+            ),
+            Err(err) => (format!("Error: {err}"), false),
+        },
         ConsoleCommand::Rebind(port) => match endpoint.rebind(port).await {
             Ok(new_addr) => (
                 format!(
@@ -99,7 +127,7 @@ pub async fn execute_console_command(
             Err(err) => (format!("Rebind failed: {err}"), false),
         },
         ConsoleCommand::Help => (
-            "Commands:\n  status               Show active bind address, peers, and channels\n  set max_peers <n>    Hot-reload global max peers per channel\n  rebind <port>        Bind new QUIC port and drain previous endpoint\n  quit | exit          Gracefully shut down orbinvexa-hub"
+            "Commands:\n  status                             Show active bind address, peers, auth, rate-limit, and channels\n  set max_peers <n>                  Hot-reload global max peers per channel\n  set rate_limit <cap> <refill>      Hot-reload IP Token Bucket capacity and refill/s\n  rebind <port>                      Bind new QUIC port and drain previous endpoint\n  quit | exit                        Gracefully shut down orbinvexa-hub"
                 .to_string(),
             false,
         ),

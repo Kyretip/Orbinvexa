@@ -83,8 +83,9 @@ impl HubService {
         }
 
         let peer_id = self.allocate_peer_id();
-        let pre_authenticated = !cfg.require_host_auth;
-        let peer = Peer::new(peer_id, remote_ip, pre_authenticated);
+        let hub_authed = !cfg.require_hub_auth;
+        let host_authed = !cfg.require_host_auth;
+        let peer = Peer::new(peer_id, remote_ip, hub_authed, host_authed);
         self.peers.insert(peer_id, PeerEntry { peer, sink });
         Ok(peer_id)
     }
@@ -117,10 +118,18 @@ impl HubService {
         }
 
         match msg {
-            ControlMsg::AuthRequest { mut token } => {
-                let result = self.handle_auth(peer_id, remote_ip, token.as_deref());
+            ControlMsg::AuthRequest {
+                mut token,
+                mut hub_password,
+            } => {
+                let result = self
+                    .handle_auth(peer_id, remote_ip, token.as_deref(), hub_password.as_deref())
+                    .await;
                 if let Some(ref mut t) = token {
                     t.zeroize();
+                }
+                if let Some(ref mut p) = hub_password {
+                    p.zeroize();
                 }
                 result
             }
@@ -243,9 +252,20 @@ impl HubService {
         self.config.set_max_peers_per_channel(max_peers)
     }
 
+    /// Hot-reloads the IP Token Bucket rate-limiter capacity and refill rate at runtime.
+    pub fn set_rate_limit(
+        &self,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> Result<(f64, f64), HubError> {
+        self.rate_limiter.update_limits(capacity, refill_per_sec)?;
+        self.config.set_rate_limit(capacity, refill_per_sec)
+    }
+
     /// Produces a snapshot of active connections and channels for the console `status` command.
     pub fn status_snapshot(&self, active_bind_addr: std::net::SocketAddr) -> HubStatusSnapshot {
         let cfg = self.config.snapshot();
+        let (rate_limit_capacity, rate_limit_refill_per_sec) = self.rate_limiter.current_limits();
         let mut channels: Vec<ChannelStatusSummary> = self
             .channels
             .iter()
@@ -266,22 +286,108 @@ impl HubService {
             active_connections: self.peers.len(),
             max_total_connections: cfg.max_total_connections,
             global_max_peers_per_channel: cfg.max_peers_per_channel,
+            require_host_auth: cfg.require_host_auth,
+            require_hub_auth: cfg.require_hub_auth,
+            rate_limit_capacity,
+            rate_limit_refill_per_sec,
             channels,
         }
     }
 
-    fn handle_auth(
+    async fn handle_auth(
         &self,
         peer_id: PeerId,
         remote_ip: IpAddr,
         token: Option<&str>,
+        hub_password: Option<&str>,
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let cfg = self.config.snapshot();
 
+        // Layer 1: Hub access password (Argon2id verified when require_hub_auth = true)
+        if cfg.require_hub_auth {
+            let already_hub_authed = self
+                .peers
+                .get(&peer_id)
+                .map(|e| e.peer.hub_authenticated)
+                .unwrap_or(false);
+
+            if !already_hub_authed {
+                let Some(phc) = cfg.hub_password_hash.as_ref().map(|h| h.as_phc().to_string())
+                else {
+                    return (
+                        Some(ControlMsg::Error {
+                            code: ErrorCode::InternalError,
+                            msg: "hub access password hash missing".to_string(),
+                        }),
+                        RateLimitDecision::Allow,
+                    );
+                };
+
+                let Some(candidate) = hub_password else {
+                    let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                    if matches!(penalty, RateLimitDecision::Drop) {
+                        return (None, RateLimitDecision::Drop);
+                    }
+                    return (
+                        Some(ControlMsg::AuthResponse {
+                            authenticated: false,
+                            peer_id: None,
+                            reason: Some("hub access password required".to_string()),
+                        }),
+                        penalty,
+                    );
+                };
+
+                let candidate_owned = candidate.to_string();
+                let hasher = Arc::clone(&self.hasher);
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    let mut pw_buf = candidate_owned;
+                    let res = hasher.verify_password(&pw_buf, &phc);
+                    pw_buf.zeroize();
+                    res
+                })
+                .await;
+
+                let verified = matches!(verify_res, Ok(Ok(true)));
+                if !verified {
+                    let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                    if matches!(penalty, RateLimitDecision::Drop) {
+                        return (None, RateLimitDecision::Drop);
+                    }
+                    return (
+                        Some(ControlMsg::AuthResponse {
+                            authenticated: false,
+                            peer_id: None,
+                            reason: Some("invalid hub access password".to_string()),
+                        }),
+                        penalty,
+                    );
+                }
+
+                if let Some(mut entry) = self.peers.get_mut(&peer_id) {
+                    entry.peer.hub_authenticated = true;
+                }
+            }
+        }
+
+        // Layer 2: Host master token (when require_host_auth = true)
         if !cfg.require_host_auth {
             if let Some(mut entry) = self.peers.get_mut(&peer_id) {
-                entry.peer.authenticated = true;
+                entry.peer.host_authenticated = true;
             }
+            return (
+                Some(ControlMsg::AuthResponse {
+                    authenticated: true,
+                    peer_id: Some(peer_id.as_u32()),
+                    reason: None,
+                }),
+                RateLimitDecision::Allow,
+            );
+        }
+
+        // If a Node authenticated with only `hub_password` (no Host token sent), allow
+        // Hub-level authentication so it can call `JoinChannel { role: PeerRole::Node }`.
+        if token.is_none() && cfg.require_hub_auth && hub_password.is_some() {
             return (
                 Some(ControlMsg::AuthResponse {
                     authenticated: true,
@@ -299,7 +405,7 @@ impl HubService {
 
         if valid {
             if let Some(mut entry) = self.peers.get_mut(&peer_id) {
-                entry.peer.authenticated = true;
+                entry.peer.host_authenticated = true;
             }
             (
                 Some(ControlMsg::AuthResponse {
@@ -334,8 +440,12 @@ impl HubService {
     ) -> ControlMsg {
         let cfg = self.config.snapshot();
 
-        let (authenticated, already_in_channel) = match self.peers.get(&peer_id) {
-            Some(e) => (e.peer.authenticated, e.peer.channel_id.is_some()),
+        let (hub_authed, host_authed, already_in_channel) = match self.peers.get(&peer_id) {
+            Some(e) => (
+                e.peer.hub_authenticated,
+                e.peer.host_authenticated,
+                e.peer.channel_id.is_some(),
+            ),
             None => {
                 return ControlMsg::Error {
                     code: ErrorCode::PeerNotFound,
@@ -344,7 +454,14 @@ impl HubService {
             }
         };
 
-        if cfg.require_host_auth && !authenticated {
+        if cfg.require_hub_auth && !hub_authed {
+            return ControlMsg::Error {
+                code: ErrorCode::AuthFailed,
+                msg: "hub access password required before creating a channel".to_string(),
+            };
+        }
+
+        if cfg.require_host_auth && !host_authed {
             return ControlMsg::Error {
                 code: ErrorCode::AuthFailed,
                 msg: "host authentication required before creating a channel".to_string(),
@@ -446,13 +563,30 @@ impl HubService {
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let cfg = self.config.snapshot();
 
-        if role == PeerRole::Host && cfg.require_host_auth {
-            let authed = self
+        if cfg.require_hub_auth {
+            let hub_authed = self
                 .peers
                 .get(&peer_id)
-                .map(|e| e.peer.authenticated)
+                .map(|e| e.peer.hub_authenticated)
                 .unwrap_or(false);
-            if !authed {
+            if !hub_authed {
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::AuthFailed,
+                        msg: "hub access password required before joining a channel".to_string(),
+                    }),
+                    RateLimitDecision::Allow,
+                );
+            }
+        }
+
+        if role == PeerRole::Host && cfg.require_host_auth {
+            let host_authed = self
+                .peers
+                .get(&peer_id)
+                .map(|e| e.peer.host_authenticated)
+                .unwrap_or(false);
+            if !host_authed {
                 return (
                     Some(ControlMsg::Error {
                         code: ErrorCode::AuthFailed,
@@ -555,12 +689,14 @@ impl HubService {
                 );
             }
 
-            channel
+            let mut list: Vec<(PeerId, PeerRole)> = channel
                 .peers
                 .iter()
                 .filter(|(id, _)| **id != peer_id)
                 .map(|(id, r)| (*id, *r))
-                .collect()
+                .collect();
+            list.sort_by_key(|(id, _)| id.as_u32());
+            list
         };
 
         if let Some(mut entry) = self.peers.get_mut(&peer_id) {

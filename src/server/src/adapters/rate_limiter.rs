@@ -1,9 +1,16 @@
-//! IP-based Token Bucket rate-limiter with graduated throttling and silent drop.
+//! IP-based Token Bucket rate-limiter with graduated throttling, silent drop, and hot-reload.
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use crate::domain::HubConfig;
+use crate::domain::config::{
+    DEFAULT_RATE_LIMIT_BAN_SECS, DEFAULT_RATE_LIMIT_CAPACITY, DEFAULT_RATE_LIMIT_MAX_AUTH_STRIKES,
+    DEFAULT_RATE_LIMIT_REFILL_PER_SEC,
+};
+use crate::error::HubError;
 use crate::ports::{RateLimitDecision, RateLimiterPort};
 
 /// Tunable parameters for [`TokenBucketRateLimiter`].
@@ -26,12 +33,25 @@ pub struct RateLimiterConfig {
 impl Default for RateLimiterConfig {
     fn default() -> Self {
         Self {
-            capacity: 20.0,
-            refill_per_sec: 4.0,
-            max_auth_strikes: 5,
+            capacity: DEFAULT_RATE_LIMIT_CAPACITY,
+            refill_per_sec: DEFAULT_RATE_LIMIT_REFILL_PER_SEC,
+            max_auth_strikes: DEFAULT_RATE_LIMIT_MAX_AUTH_STRIKES,
             base_delay: Duration::from_millis(250),
-            ban_duration: Duration::from_secs(30),
+            ban_duration: Duration::from_secs(DEFAULT_RATE_LIMIT_BAN_SECS),
             max_tracked_ips: 16_384,
+        }
+    }
+}
+
+impl RateLimiterConfig {
+    /// Constructs a [`RateLimiterConfig`] from the active [`HubConfig`].
+    pub fn from_hub_config(hub_cfg: &HubConfig) -> Self {
+        Self {
+            capacity: hub_cfg.rate_limit_capacity,
+            refill_per_sec: hub_cfg.rate_limit_refill_per_sec,
+            max_auth_strikes: hub_cfg.rate_limit_max_auth_strikes,
+            ban_duration: Duration::from_secs(hub_cfg.rate_limit_ban_secs),
+            ..Self::default()
         }
     }
 }
@@ -78,7 +98,7 @@ impl IpBucket {
 /// 2. Exhausted tokens or initial auth failures return `Delay(backoff)` to tarpit abusers.
 /// 3. Continued spam or auth brute-force returns `Drop` for silent packet/connection drops.
 pub struct TokenBucketRateLimiter {
-    cfg: RateLimiterConfig,
+    cfg: ArcSwap<RateLimiterConfig>,
     buckets: DashMap<IpAddr, IpBucket>,
 }
 
@@ -86,26 +106,27 @@ impl TokenBucketRateLimiter {
     /// Creates a new `TokenBucketRateLimiter` with the given configuration.
     pub fn new(cfg: RateLimiterConfig) -> Self {
         Self {
-            cfg,
+            cfg: ArcSwap::from_pointee(cfg),
             buckets: DashMap::new(),
         }
     }
 
-    /// Creates a rate-limiter with production defaults.
+    /// Creates a rate-limiter with production defaults (`capacity = 30.0`, `refill = 6.0/s`).
     pub fn with_defaults() -> Self {
         Self::new(RateLimiterConfig::default())
     }
 
     fn consume(&self, ip: IpAddr, cost: f64) -> RateLimitDecision {
+        let cfg = self.cfg.load();
         let now = Instant::now();
-        self.prune_if_needed(now);
+        self.prune_if_needed(&cfg, now);
 
         let mut bucket = self
             .buckets
             .entry(ip)
-            .or_insert_with(|| IpBucket::new(self.cfg.capacity, now));
+            .or_insert_with(|| IpBucket::new(cfg.capacity, now));
 
-        bucket.refill(&self.cfg, now);
+        bucket.refill(&cfg, now);
 
         if bucket.banned_until.is_some() {
             return RateLimitDecision::Drop;
@@ -121,16 +142,16 @@ impl TokenBucketRateLimiter {
         bucket.spam_strikes = bucket.spam_strikes.saturating_add(1);
 
         if bucket.spam_strikes >= 3 {
-            bucket.banned_until = Some(now + self.cfg.ban_duration);
+            bucket.banned_until = Some(now + cfg.ban_duration);
             RateLimitDecision::Drop
         } else {
             let factor = 1u32.checked_shl(bucket.spam_strikes.min(4)).unwrap_or(16);
-            RateLimitDecision::Delay(self.cfg.base_delay.saturating_mul(factor))
+            RateLimitDecision::Delay(cfg.base_delay.saturating_mul(factor))
         }
     }
 
-    fn prune_if_needed(&self, now: Instant) {
-        if self.buckets.len() < self.cfg.max_tracked_ips {
+    fn prune_if_needed(&self, cfg: &RateLimiterConfig, now: Instant) {
+        if self.buckets.len() < cfg.max_tracked_ips {
             return;
         }
         let stale_cutoff = Duration::from_secs(300);
@@ -151,23 +172,49 @@ impl RateLimiterPort for TokenBucketRateLimiter {
     }
 
     fn record_auth_failure(&self, ip: IpAddr) -> RateLimitDecision {
+        let cfg = self.cfg.load();
         let now = Instant::now();
         let mut bucket = self
             .buckets
             .entry(ip)
-            .or_insert_with(|| IpBucket::new(self.cfg.capacity, now));
+            .or_insert_with(|| IpBucket::new(cfg.capacity, now));
 
-        bucket.refill(&self.cfg, now);
+        bucket.refill(&cfg, now);
         bucket.auth_strikes = bucket.auth_strikes.saturating_add(1);
         bucket.tokens = (bucket.tokens - 4.0).max(0.0);
 
-        if bucket.auth_strikes >= self.cfg.max_auth_strikes {
-            bucket.banned_until = Some(now + self.cfg.ban_duration);
+        if bucket.auth_strikes >= cfg.max_auth_strikes {
+            bucket.banned_until = Some(now + cfg.ban_duration);
             RateLimitDecision::Drop
         } else {
             let shift = bucket.auth_strikes.saturating_sub(1).min(4);
             let factor = 1u32.checked_shl(shift).unwrap_or(16);
-            RateLimitDecision::Delay(self.cfg.base_delay.saturating_mul(factor))
+            RateLimitDecision::Delay(cfg.base_delay.saturating_mul(factor))
         }
+    }
+
+    fn update_limits(&self, capacity: f64, refill_per_sec: f64) -> Result<(), HubError> {
+        if !capacity.is_finite() || capacity <= 0.0 {
+            return Err(HubError::Config(
+                "rate_limit_capacity must be a positive finite number".to_string(),
+            ));
+        }
+        if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
+            return Err(HubError::Config(
+                "rate_limit_refill_per_sec must be a positive finite number".to_string(),
+            ));
+        }
+        self.cfg.rcu(|current| {
+            let mut next = **current;
+            next.capacity = capacity;
+            next.refill_per_sec = refill_per_sec;
+            next
+        });
+        Ok(())
+    }
+
+    fn current_limits(&self) -> (f64, f64) {
+        let cfg = self.cfg.load();
+        (cfg.capacity, cfg.refill_per_sec)
     }
 }
