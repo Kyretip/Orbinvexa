@@ -1,7 +1,8 @@
 use crate::{
     BincodeCodec, ChannelId, ControlMsg, DEFAULT_MAX_MESSAGE_BYTES, ENVELOPE_HEADER_LEN, E2eMsg,
-    Envelope, ErrorCode, FsEntry, MessageCodec, PeerId, PeerRole, ProtoError, ShellType,
-    StreamType, decode_control, decode_e2e, encode_control, encode_e2e,
+    Envelope, ErrorCode, FsEntry, INVITE_KEY_PREFIX, InviteKey, MessageCodec, NicknamePolicy,
+    PROTOCOL_VERSION, PeerId, PeerRole, PinKind, ProtoError, ShellType, StreamType,
+    decode_control, decode_e2e, encode_control, encode_e2e,
 };
 
 #[test]
@@ -55,6 +56,14 @@ fn envelope_bincode_roundtrip() {
 #[test]
 fn control_msg_all_variants_roundtrip() {
     let messages = vec![
+        ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: NicknamePolicy::Blind,
+        },
+        ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: NicknamePolicy::HubVisible,
+        },
         ControlMsg::AuthRequest {
             token: Some("host-secret-token".to_string()),
             hub_password: Some("hub-entry-secret".to_string()),
@@ -83,19 +92,27 @@ fn control_msg_all_variants_roundtrip() {
             channel_id: "chan_alpha-01".to_string(),
             password: None,
             role: PeerRole::Node,
+            nickname: None,
+        },
+        ControlMsg::JoinChannel {
+            channel_id: "chan_alpha-01".to_string(),
+            password: Some("pw".to_string()),
+            role: PeerRole::Node,
+            nickname: Some("gpu-worker-01".to_string()),
         },
         ControlMsg::PeerJoined {
             channel_id: "chan_alpha-01".to_string(),
             peer_id: 2,
             role: PeerRole::Host,
+            nickname: Some("ops-host".to_string()),
         },
         ControlMsg::PeerDisconnected {
             peer_id: 2,
             reason: "idle timeout".to_string(),
         },
         ControlMsg::Error {
-            code: ErrorCode::ChannelFull,
-            msg: "channel at capacity".to_string(),
+            code: ErrorCode::PolicyViolation,
+            msg: "strict-blind rejected hub_visible".to_string(),
         },
     ];
 
@@ -114,6 +131,9 @@ fn e2e_msg_all_variants_roundtrip() {
         },
         E2eMsg::HandshakeAck {
             public_key: [0x22; 32],
+        },
+        E2eMsg::PeerProfile {
+            nickname: "prod-db-node-01".to_string(),
         },
         E2eMsg::ExecRequest {
             id: 1,
@@ -207,7 +227,10 @@ fn codec_enforces_size_limit_and_rejects_trailing_bytes() {
     };
     let mut bytes = encode_control(&msg).expect("encode");
     bytes.push(0xFF);
-    assert!(matches!(decode_control(&bytes), Err(ProtoError::Deserialize(_))));
+    assert!(matches!(
+        decode_control(&bytes),
+        Err(ProtoError::Deserialize(_))
+    ));
     assert_eq!(BincodeCodec::default().max_bytes(), DEFAULT_MAX_MESSAGE_BYTES);
 }
 
@@ -226,6 +249,16 @@ fn channel_id_validation_and_sensitive_debug_redaction() {
     let ctrl_dbg = format!("{ctrl:?}");
     assert!(!ctrl_dbg.contains("ULTRA_SECRET_PW"));
 
+    let join = ControlMsg::JoinChannel {
+        channel_id: "ch1".to_string(),
+        password: Some("JOIN_SECRET".to_string()),
+        role: PeerRole::Node,
+        nickname: Some("CANARY_NICK_999".to_string()),
+    };
+    let join_dbg = format!("{join:?}");
+    assert!(!join_dbg.contains("JOIN_SECRET"));
+    assert!(!join_dbg.contains("CANARY_NICK_999"));
+
     let e2e = E2eMsg::ExecRequest {
         id: 7,
         shell: ShellType::Bash,
@@ -233,4 +266,75 @@ fn channel_id_validation_and_sensitive_debug_redaction() {
     };
     let e2e_dbg = format!("{e2e:?}");
     assert!(!e2e_dbg.contains("/etc/shadow"));
+
+    let prof = E2eMsg::PeerProfile {
+        nickname: "SECRET_NODE_NAME".to_string(),
+    };
+    assert!(!format!("{prof:?}").contains("SECRET_NODE_NAME"));
+}
+
+#[test]
+fn invite_key_encode_decode_roundtrip_and_rejection() {
+    let sha_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let key = InviteKey::new(
+        "127.0.0.1:4433",
+        PinKind::Sha256,
+        "0123:4567:89AB:CDEF:0123:4567:89AB:CDEF:0123:4567:89AB:CDEF:0123:4567:89AB:CDEF",
+        "ch-prod-01",
+        Some("chan-pass-123".to_string()),
+        Some("hub-gate-456".to_string()),
+    )
+    .expect("construct invite key");
+
+    let encoded = key.encode().expect("encode invite key");
+    assert!(encoded.starts_with(INVITE_KEY_PREFIX));
+    assert!(!encoded.contains('\n'));
+    assert!(!encoded.contains('='));
+
+    let decoded = InviteKey::decode(&encoded).expect("decode invite key");
+    assert_eq!(decoded.hub_addr, "127.0.0.1:4433");
+    assert_eq!(decoded.pin_kind, PinKind::Sha256);
+    assert_eq!(decoded.pin, sha_pin);
+    assert_eq!(decoded.channel_id, "ch-prod-01");
+    assert_eq!(decoded.channel_password.as_deref(), Some("chan-pass-123"));
+    assert_eq!(decoded.hub_password.as_deref(), Some("hub-gate-456"));
+
+    // Debug output must redact secrets
+    let dbg = format!("{decoded:?}");
+    assert!(!dbg.contains("chan-pass-123"));
+    assert!(!dbg.contains("hub-gate-456"));
+
+    // Blake3 variant without optional passwords
+    let blake_key = InviteKey::new(
+        "hub.example.org:5555",
+        PinKind::Blake3,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "ch_open",
+        None,
+        None,
+    )
+    .expect("blake3 key");
+    let blake_decoded = InviteKey::decode(&blake_key.encode().expect("encode")).expect("decode");
+    assert_eq!(blake_decoded.pin_kind, PinKind::Blake3);
+    assert_eq!(blake_decoded.channel_password, None);
+    assert_eq!(blake_decoded.hub_password, None);
+
+    // Invalid inputs must be rejected
+    assert!(matches!(
+        InviteKey::decode("wrong_prefix"),
+        Err(ProtoError::InvalidInviteKey(_))
+    ));
+    assert!(matches!(
+        InviteKey::decode("orbx_"),
+        Err(ProtoError::InvalidInviteKey(_))
+    ));
+    assert!(matches!(
+        InviteKey::decode("orbx_!!!not_base64!!!"),
+        Err(ProtoError::InvalidInviteKey(_))
+    ));
+    assert!(matches!(
+        InviteKey::decode("orbx_AAAA"),
+        Err(ProtoError::InvalidInviteKey(_))
+    ));
+    assert!(InviteKey::new("127.0.0.1:4433", PinKind::Sha256, "short", "ch1", None, None).is_err());
 }

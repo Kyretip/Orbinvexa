@@ -1,9 +1,10 @@
 use crypto::{Argon2idHasher, Argon2idParams};
-use proto::{ControlMsg, ErrorCode, PeerId, PeerRole, StreamType};
+use proto::{ControlMsg, ErrorCode, NicknamePolicy, PROTOCOL_VERSION, PeerId, PeerRole, StreamType};
 use rustls::pki_types::CertificateDer;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 use crate::adapters::console::{
@@ -12,7 +13,9 @@ use crate::adapters::console::{
 use crate::adapters::quic::framing::{
     read_control_frame, read_relay_header, write_control_frame, write_relay_header,
 };
-use crate::adapters::quic::{QuicHubServer, ORBINVEXA_ALPN};
+use crate::adapters::quic::{
+    ORBINVEXA_ALPN, QuicHubServer, load_or_create_persistent_server_config,
+};
 use crate::adapters::rate_limiter::{RateLimiterConfig, TokenBucketRateLimiter};
 use crate::application::HubService;
 use crate::domain::{
@@ -20,6 +23,20 @@ use crate::domain::{
     SharedHubConfig,
 };
 use crate::ports::{RateLimitDecision, RateLimiterPort, RelayEndpointPort};
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "orbinvexa_hub_test_{tag}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
 
 #[allow(deprecated)]
 fn build_test_client_endpoint(cert_der: &[u8]) -> quinn::Endpoint {
@@ -49,20 +66,31 @@ fn build_test_client_endpoint(cert_der: &[u8]) -> quinn::Endpoint {
     endpoint
 }
 
-fn build_fast_test_hub(max_peers_per_channel: u16) -> (Arc<HubService>, Arc<QuicHubServer>) {
-    let cfg = HubConfig {
-        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        bind_port: 0,
-        max_total_connections: 32,
-        max_peers_per_channel,
-        require_host_auth: false,
-        host_master_token: None,
-        auto_generated_master_token: false,
-        require_hub_auth: false,
-        hub_password_hash: None,
-        local_open: true,
-        ..HubConfig::default()
+async fn open_control_and_read_caps(
+    conn: &quinn::Connection,
+) -> (quinn::SendStream, quinn::RecvStream, NicknamePolicy) {
+    let mut cap_recv = conn
+        .accept_uni()
+        .await
+        .expect("accept ServerCapabilities uni stream");
+    let policy = match read_control_frame(&mut cap_recv)
+        .await
+        .expect("read ServerCapabilities")
+    {
+        Some(ControlMsg::ServerCapabilities {
+            protocol_version,
+            nickname_policy,
+        }) => {
+            assert_eq!(protocol_version, PROTOCOL_VERSION);
+            nickname_policy
+        }
+        other => panic!("expected initial ServerCapabilities, got {other:?}"),
     };
+    let (send, recv) = conn.open_bi().await.expect("open control stream");
+    (send, recv, policy)
+}
+
+fn build_fast_test_hub_with_config(cfg: HubConfig) -> (Arc<HubService>, Arc<QuicHubServer>) {
     let shared_cfg = SharedHubConfig::new(cfg);
     let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
         memory_kib: 8 * 1024,
@@ -86,20 +114,38 @@ fn build_fast_test_hub(max_peers_per_channel: u16) -> (Arc<HubService>, Arc<Quic
     (hub, server)
 }
 
+fn build_fast_test_hub(max_peers_per_channel: u16) -> (Arc<HubService>, Arc<QuicHubServer>) {
+    build_fast_test_hub_with_config(HubConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bind_port: 0,
+        max_total_connections: 32,
+        max_peers_per_channel,
+        require_host_auth: false,
+        host_master_token: None,
+        auto_generated_master_token: false,
+        require_hub_auth: false,
+        hub_password_hash: None,
+        local_open: true,
+        nickname_policy: NicknamePolicy::Blind,
+        ..HubConfig::default()
+    })
+}
+
 #[test]
-fn domain_config_layers_secure_defaults_local_open_and_channel_rules() {
+fn domain_config_layers_yaml_precedence_toml_compat_and_channel_rules() {
     let fast_hasher = Argon2idHasher::with_params(Argon2idParams {
         memory_kib: 8 * 1024,
         iterations: 1,
         parallelism: 1,
     });
 
-    // 1. Default parameterless startup MUST be secure: require_host_auth=true + auto-generated >=32 char token
+    // 1. Default parameterless startup MUST be secure: require_host_auth=true, nickname_policy=blind
     let default_secure =
         HubConfig::from_layers(None, HubCliOverrides::default(), &fast_hasher)
             .expect("secure default config");
     assert!(default_secure.require_host_auth);
     assert!(default_secure.auto_generated_master_token);
+    assert_eq!(default_secure.nickname_policy, NicknamePolicy::Blind);
     let auto_tok = default_secure
         .host_master_token
         .as_ref()
@@ -123,21 +169,86 @@ fn domain_config_layers_secure_defaults_local_open_and_channel_rules() {
     assert!(!local_open.require_host_auth);
     assert!(!local_open.require_hub_auth);
 
-    // 3. hub.toml + CLI layers with hub_password (stored ONLY as Argon2id PHC) and rate-limit overrides
-    let toml_raw = r#"
-        bind_port = 5500
-        max_total_connections = 128
-        max_peers_per_channel = 4
-        require_host_auth = true
-        host_master_token = "super-secret-master"
-        require_hub_auth = true
-        hub_password = "HubEntrySecret#2026"
-        rate_limit_capacity = 50.0
-        rate_limit_refill_per_sec = 10.0
-        rate_limit_max_auth_strikes = 7
-        rate_limit_ban_secs = 45
-    "#;
-    let file_cfg: HubFileConfig = toml::from_str(toml_raw).expect("parse toml");
+    // 3. orbin.yaml (nested `hub:` section) + CLI override precedence
+    let tmp = unique_temp_dir("yaml_precedence");
+    let yaml_path = tmp.join("orbin.yaml");
+    std::fs::write(
+        &yaml_path,
+        r#"
+hub:
+  bind_port: 5511
+  max_total_connections: 256
+  max_peers_per_channel: 6
+  require_host_auth: true
+  host_master_token: "yaml-master-token"
+  require_hub_auth: true
+  hub_password: "YamlHubPassword#2026"
+  nickname_policy: hub_visible
+  rate_limit_capacity: 42.0
+  rate_limit_refill_per_sec: 9.0
+  tls_cert_path: "certs/hub.pem"
+  tls_key_path: "certs/hub.key"
+client:
+  strict_blind: true
+"#,
+    )
+    .expect("write orbin.yaml");
+
+    let yaml_file_cfg = HubFileConfig::load_from_path(&yaml_path).expect("load orbin.yaml");
+    let yaml_cfg = HubConfig::from_layers(
+        Some(yaml_file_cfg),
+        HubCliOverrides {
+            config_path: Some(yaml_path.clone()),
+            bind_port: Some(6611),
+            nickname_policy: Some(NicknamePolicy::Blind),
+            ephemeral_tls: true,
+            ..HubCliOverrides::default()
+        },
+        &fast_hasher,
+    )
+    .expect("layered yaml config");
+
+    // CLI overrides win over orbin.yaml
+    assert_eq!(yaml_cfg.bind_port, 6611);
+    assert_eq!(yaml_cfg.nickname_policy, NicknamePolicy::Blind);
+    assert!(yaml_cfg.ephemeral_tls);
+    assert!(yaml_cfg.persistent_tls_paths().is_none());
+    // Non-overridden fields come from orbin.yaml
+    assert_eq!(yaml_cfg.max_total_connections, 256);
+    assert_eq!(yaml_cfg.max_peers_per_channel, 6);
+    assert!(yaml_cfg.require_host_auth);
+    assert!(yaml_cfg.require_hub_auth);
+    assert_eq!(yaml_cfg.rate_limit_capacity, 42.0);
+    assert_eq!(yaml_cfg.rate_limit_refill_per_sec, 9.0);
+    assert!(
+        yaml_cfg
+            .host_master_token
+            .as_ref()
+            .expect("master")
+            .verify("yaml-master-token")
+    );
+
+    // 4. Backward-compatible legacy hub.toml loading
+    let toml_path = tmp.join("hub.toml");
+    std::fs::write(
+        &toml_path,
+        r#"
+bind_port = 5500
+max_total_connections = 128
+max_peers_per_channel = 4
+require_host_auth = true
+host_master_token = "super-secret-master"
+require_hub_auth = true
+hub_password = "HubEntrySecret#2026"
+rate_limit_capacity = 50.0
+rate_limit_refill_per_sec = 10.0
+rate_limit_max_auth_strikes = 7
+rate_limit_ban_secs = 45
+"#,
+    )
+    .expect("write hub.toml");
+
+    let file_cfg = HubFileConfig::load_from_path(&toml_path).expect("load legacy hub.toml");
     let cfg = HubConfig::from_layers(
         Some(file_cfg),
         HubCliOverrides {
@@ -146,7 +257,7 @@ fn domain_config_layers_secure_defaults_local_open_and_channel_rules() {
         },
         &fast_hasher,
     )
-    .expect("layered config");
+    .expect("layered toml config");
 
     assert_eq!(cfg.bind_port, 6600);
     assert_eq!(cfg.max_total_connections, 128);
@@ -178,10 +289,37 @@ fn domain_config_layers_secure_defaults_local_open_and_channel_rules() {
     let phc = ChannelPasswordHash::new("$argon2id$v=19$m=8192,t=1,p=1$salt$hash".to_string())
         .expect("valid argon2id prefix");
     assert!(!format!("{phc:?}").contains("salt"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn token_bucket_rate_limiter_escalates_allow_delay_drop() {
+fn persistent_tls_certificate_keeps_identical_sha256_across_restarts() {
+    let tmp = unique_temp_dir("persistent_tls");
+    let cert_path = tmp.join("tls").join("hub-cert.pem");
+    let key_path = tmp.join("tls").join("hub-key.pem");
+    let san = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+
+    // First boot: creates cert and key on disk
+    let (_cfg1, info1) = load_or_create_persistent_server_config(&cert_path, &key_path, san.clone())
+        .expect("first boot persistent TLS");
+    assert!(info1.persistent);
+    assert!(cert_path.exists());
+    assert!(key_path.exists());
+
+    // Second boot: reloads exact same cert & key -> identical SHA-256 and BLAKE3 pins!
+    let (_cfg2, info2) = load_or_create_persistent_server_config(&cert_path, &key_path, san)
+        .expect("second boot persistent TLS");
+    assert!(info2.persistent);
+    assert_eq!(info1.sha256_fingerprint, info2.sha256_fingerprint);
+    assert_eq!(info1.blake3_fingerprint, info2.blake3_fingerprint);
+    assert_eq!(info1.cert_der, info2.cert_der);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn token_bucket_rate_limiter_escalates_and_supports_manual_ban_unban() {
     let limiter = TokenBucketRateLimiter::new(RateLimiterConfig {
         capacity: 4.0,
         refill_per_sec: 0.01,
@@ -218,6 +356,20 @@ fn token_bucket_rate_limiter_escalates_allow_delay_drop() {
         RateLimitDecision::Drop
     );
     assert_eq!(limiter.check_connection(ip_brute), RateLimitDecision::Drop);
+
+    // Manual IP ban / unban
+    let ip_manual = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    assert_eq!(limiter.check_connection(ip_manual), RateLimitDecision::Allow);
+    limiter.ban_ip(ip_manual);
+    assert_eq!(limiter.check_connection(ip_manual), RateLimitDecision::Drop);
+    assert_eq!(
+        limiter.check_control_request(ip_manual),
+        RateLimitDecision::Drop
+    );
+    assert_eq!(limiter.banned_ips(), vec![ip_manual]);
+    assert!(limiter.unban_ip(ip_manual));
+    assert!(!limiter.unban_ip(ip_manual));
+    assert_eq!(limiter.check_connection(ip_manual), RateLimitDecision::Allow);
 }
 
 #[test]
@@ -225,6 +377,30 @@ fn console_command_parser_handles_all_commands() {
     assert_eq!(
         parse_console_command("status"),
         Ok(Some(ConsoleCommand::Status))
+    );
+    assert_eq!(
+        parse_console_command("kick 42"),
+        Ok(Some(ConsoleCommand::Kick(42)))
+    );
+    assert_eq!(
+        parse_console_command("close-channel ch_deadbeef"),
+        Ok(Some(ConsoleCommand::CloseChannel("ch_deadbeef".to_string())))
+    );
+    assert_eq!(
+        parse_console_command("ban 192.0.2.9"),
+        Ok(Some(ConsoleCommand::Ban(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 9
+        )))))
+    );
+    assert_eq!(
+        parse_console_command("unban 192.0.2.9"),
+        Ok(Some(ConsoleCommand::Unban(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 9
+        )))))
+    );
+    assert_eq!(
+        parse_console_command("set max_connections 512"),
+        Ok(Some(ConsoleCommand::SetMaxConnections(512)))
     );
     assert_eq!(
         parse_console_command("set max_peers 8"),
@@ -241,8 +417,13 @@ fn console_command_parser_handles_all_commands() {
         parse_console_command("rebind 7443"),
         Ok(Some(ConsoleCommand::Rebind(7443)))
     );
+    assert_eq!(
+        parse_console_command("reload"),
+        Ok(Some(ConsoleCommand::Reload))
+    );
     assert_eq!(parse_console_command("   "), Ok(None));
     assert!(parse_console_command("rebind notaport").is_err());
+    assert!(parse_console_command("ban not-an-ip").is_err());
     assert!(parse_console_command("unknown cmd").is_err());
 }
 
@@ -255,13 +436,14 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
 
     let client_ep = build_test_client_endpoint(&server.cert_info().cert_der);
 
-    // 1. Peer A (Host) connects and creates an Argon2id-protected 1v1 channel
+    // 1. Peer A (Host) connects, receives ServerCapabilities(blind), and creates an Argon2id 1v1 channel
     let conn_a = client_ep
         .connect(initial_addr, "localhost")
         .expect("connect A")
         .await
         .expect("handshake A");
-    let (mut ctrl_a_send, mut ctrl_a_recv) = conn_a.open_bi().await.expect("ctrl stream A");
+    let (mut ctrl_a_send, mut ctrl_a_recv, cap_a) = open_control_and_read_caps(&conn_a).await;
+    assert_eq!(cap_a, NicknamePolicy::Blind);
 
     write_control_frame(
         &mut ctrl_a_send,
@@ -296,13 +478,14 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
         .expect("connect C")
         .await
         .expect("handshake C");
-    let (mut ctrl_c_send, mut ctrl_c_recv) = conn_c.open_bi().await.expect("ctrl stream C");
+    let (mut ctrl_c_send, mut ctrl_c_recv, _) = open_control_and_read_caps(&conn_c).await;
     write_control_frame(
         &mut ctrl_c_send,
         &ControlMsg::JoinChannel {
             channel_id: channel_id.clone(),
             password: Some("wrong-pw".to_string()),
             role: PeerRole::Node,
+            nickname: None,
         },
     )
     .await
@@ -322,13 +505,14 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
         .expect("connect B")
         .await
         .expect("handshake B");
-    let (mut ctrl_b_send, mut ctrl_b_recv) = conn_b.open_bi().await.expect("ctrl stream B");
+    let (mut ctrl_b_send, mut ctrl_b_recv, _) = open_control_and_read_caps(&conn_b).await;
     write_control_frame(
         &mut ctrl_b_send,
         &ControlMsg::JoinChannel {
             channel_id: channel_id.clone(),
             password: Some("channel-secret-99".to_string()),
             role: PeerRole::Node,
+            nickname: None,
         },
     )
     .await
@@ -370,6 +554,7 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
             channel_id: channel_id.clone(),
             password: Some("channel-secret-99".to_string()),
             role: PeerRole::Node,
+            nickname: None,
         },
     )
     .await
@@ -473,7 +658,7 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
         .expect("connect D on rebound port")
         .await
         .expect("handshake D on rebound port");
-    let (mut ctrl_d_send, mut ctrl_d_recv) = conn_d.open_bi().await.expect("ctrl D");
+    let (mut ctrl_d_send, mut ctrl_d_recv, _) = open_control_and_read_caps(&conn_d).await;
     write_control_frame(
         &mut ctrl_d_send,
         &ControlMsg::AuthRequest {
@@ -577,7 +762,7 @@ async fn dual_layer_hub_password_and_host_token_enforcement() {
         .expect("c1")
         .await
         .expect("h1");
-    let (mut s1, mut r1) = conn1.open_bi().await.expect("bi1");
+    let (mut s1, mut r1, _) = open_control_and_read_caps(&conn1).await;
     write_control_frame(
         &mut s1,
         &ControlMsg::CreateChannel {
@@ -634,13 +819,14 @@ async fn dual_layer_hub_password_and_host_token_enforcement() {
         .expect("c2")
         .await
         .expect("h2");
-    let (mut s2, mut r2) = conn2.open_bi().await.expect("bi2");
+    let (mut s2, mut r2, _) = open_control_and_read_caps(&conn2).await;
     write_control_frame(
         &mut s2,
         &ControlMsg::JoinChannel {
             channel_id: channel_id.clone(),
             password: None,
             role: PeerRole::Node,
+            nickname: None,
         },
     )
     .await
@@ -676,6 +862,7 @@ async fn dual_layer_hub_password_and_host_token_enforcement() {
             channel_id,
             password: None,
             role: PeerRole::Node,
+            nickname: None,
         },
     )
     .await
@@ -688,4 +875,336 @@ async fn dual_layer_hub_password_and_host_token_enforcement() {
     conn1.close(0u32.into(), b"done");
     conn2.close(0u32.into(), b"done");
     server.shutdown();
+}
+
+#[tokio::test]
+async fn zero_trust_blind_nickname_canary_has_zero_hub_leakage_vs_hub_visible() {
+    // Part A: `blind` mode (default) MUST discard any canary nickname and leave zero trace in Hub status/events.
+    let (hub_blind, srv_blind) = build_fast_test_hub(4);
+    let ep_blind = build_test_client_endpoint(&srv_blind.cert_info().cert_der);
+    let addr_blind = srv_blind.active_addr();
+
+    let host_conn = ep_blind
+        .connect(addr_blind, "localhost")
+        .expect("host")
+        .await
+        .expect("host hs");
+    let (mut hs, mut hr, cap) = open_control_and_read_caps(&host_conn).await;
+    assert_eq!(cap, NicknamePolicy::Blind);
+
+    write_control_frame(
+        &mut hs,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create");
+    let ch_id = match read_control_frame(&mut hr).await.expect("created") {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let node_conn = ep_blind
+        .connect(addr_blind, "localhost")
+        .expect("node")
+        .await
+        .expect("node hs");
+    let (mut ns, mut nr, node_cap) = open_control_and_read_caps(&node_conn).await;
+    assert_eq!(node_cap, NicknamePolicy::Blind);
+
+    // Even if a rogue client sends a canary nickname under `blind`, Hub discards it!
+    let canary = "ORBX_BLIND_CANARY_NICK_8842";
+    write_control_frame(
+        &mut ns,
+        &ControlMsg::JoinChannel {
+            channel_id: ch_id.clone(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: Some(canary.to_string()),
+        },
+    )
+    .await
+    .expect("join");
+
+    // Check PeerJoined frames on both Node and Host have nickname == None
+    for _ in 0..2 {
+        match read_control_frame(&mut nr).await.expect("nr") {
+            Some(ControlMsg::PeerJoined { nickname, .. }) => assert_eq!(nickname, None),
+            other => panic!("expected PeerJoined, got {other:?}"),
+        }
+    }
+    match read_control_frame(&mut hr).await.expect("hr") {
+        Some(ControlMsg::PeerJoined { nickname, .. }) => assert_eq!(nickname, None),
+        other => panic!("expected PeerJoined on host, got {other:?}"),
+    }
+
+    // Hub status snapshot & formatted console output MUST NOT contain canary anywhere!
+    let snap = hub_blind.status_snapshot(addr_blind);
+    assert!(!format!("{snap:?}").contains(canary));
+    let (status_out, _) =
+        execute_console_command(ConsoleCommand::Status, &hub_blind, srv_blind.as_ref()).await;
+    assert!(!status_out.contains(canary));
+    assert!(status_out.contains("Nickname Pol: blind"));
+
+    host_conn.close(0u32.into(), b"done");
+    node_conn.close(0u32.into(), b"done");
+    srv_blind.shutdown();
+
+    // Part B: `hub_visible` mode advertises `HubVisible` and surfaces nickname in `status` + `PeerJoined`.
+    let (hub_vis, srv_vis) = build_fast_test_hub_with_config(HubConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bind_port: 0,
+        max_total_connections: 16,
+        max_peers_per_channel: 4,
+        require_host_auth: false,
+        require_hub_auth: false,
+        local_open: true,
+        nickname_policy: NicknamePolicy::HubVisible,
+        ..HubConfig::default()
+    });
+    let ep_vis = build_test_client_endpoint(&srv_vis.cert_info().cert_der);
+    let addr_vis = srv_vis.active_addr();
+
+    let h_conn = ep_vis
+        .connect(addr_vis, "localhost")
+        .expect("hv")
+        .await
+        .expect("hv hs");
+    let (mut hvs, mut hvr, cap_v) = open_control_and_read_caps(&h_conn).await;
+    assert_eq!(cap_v, NicknamePolicy::HubVisible);
+    write_control_frame(
+        &mut hvs,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create");
+    let vis_ch = match read_control_frame(&mut hvr).await.expect("created") {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let n_conn = ep_vis
+        .connect(addr_vis, "localhost")
+        .expect("nv")
+        .await
+        .expect("nv hs");
+    let (mut nvs, mut nvr, _) = open_control_and_read_caps(&n_conn).await;
+    write_control_frame(
+        &mut nvs,
+        &ControlMsg::JoinChannel {
+            channel_id: vis_ch,
+            password: None,
+            role: PeerRole::Node,
+            nickname: Some("it-workstation-07".to_string()),
+        },
+    )
+    .await
+    .expect("join vis");
+
+    let _ = read_control_frame(&mut nvr).await;
+    let _ = read_control_frame(&mut nvr).await;
+    match read_control_frame(&mut hvr).await.expect("hvr") {
+        Some(ControlMsg::PeerJoined { nickname, .. }) => {
+            assert_eq!(nickname.as_deref(), Some("it-workstation-07"));
+        }
+        other => panic!("expected PeerJoined with nickname, got {other:?}"),
+    }
+
+    let (vis_status, _) =
+        execute_console_command(ConsoleCommand::Status, &hub_vis, srv_vis.as_ref()).await;
+    assert!(vis_status.contains("Nickname Pol: hub_visible"));
+    assert!(vis_status.contains("it-workstation-07"));
+
+    h_conn.close(0u32.into(), b"done");
+    n_conn.close(0u32.into(), b"done");
+    srv_vis.shutdown();
+}
+
+#[tokio::test]
+async fn live_admin_commands_kick_close_channel_ban_unban_max_conns_and_reload() {
+    let tmp = unique_temp_dir("live_admin");
+    let yaml_path = tmp.join("orbin.yaml");
+    std::fs::write(
+        &yaml_path,
+        r#"
+bind_ip: "127.0.0.1"
+bind_port: 0
+max_total_connections: 16
+max_peers_per_channel: 4
+local_open: true
+nickname_policy: blind
+rate_limit_capacity: 100.0
+rate_limit_refill_per_sec: 50.0
+"#,
+    )
+    .expect("write initial orbin.yaml");
+
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+    let file_cfg = HubFileConfig::load_from_path(&yaml_path).expect("load yaml");
+    let hub_cfg = HubConfig::from_layers(
+        Some(file_cfg),
+        HubCliOverrides {
+            config_path: Some(yaml_path.clone()),
+            ..HubCliOverrides::default()
+        },
+        hasher.as_ref(),
+    )
+    .expect("build cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(
+        RateLimiterConfig::from_hub_config(&hub_cfg),
+    ));
+    let hub = Arc::new(HubService::new(
+        SharedHubConfig::new(hub_cfg),
+        hasher,
+        limiter,
+    ));
+    let server = QuicHubServer::bind(
+        Arc::clone(&hub),
+        vec!["localhost".to_string(), "127.0.0.1".to_string()],
+    )
+    .expect("bind");
+    let ep = build_test_client_endpoint(&server.cert_info().cert_der);
+    let addr = server.active_addr();
+
+    // Connect Host + Node1 + Node2 into Channel 1
+    let c_host = ep.connect(addr, "localhost").expect("h").await.expect("hs");
+    let (mut hs, mut hr, _) = open_control_and_read_caps(&c_host).await;
+    write_control_frame(
+        &mut hs,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create");
+    let ch1 = match read_control_frame(&mut hr).await.expect("created") {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let c_n1 = ep.connect(addr, "localhost").expect("n1").await.expect("hs");
+    let (mut n1s, mut n1r, _) = open_control_and_read_caps(&c_n1).await;
+    write_control_frame(
+        &mut n1s,
+        &ControlMsg::JoinChannel {
+            channel_id: ch1.clone(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join n1");
+    let _ = read_control_frame(&mut n1r).await;
+    let _ = read_control_frame(&mut n1r).await;
+    let n1_id = match read_control_frame(&mut hr).await.expect("hr n1") {
+        Some(ControlMsg::PeerJoined { peer_id, .. }) => peer_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 1. `kick <n1_id>` immediately drops Node1 and notifies Host without harming Host
+    let (kick_out, _) =
+        execute_console_command(ConsoleCommand::Kick(n1_id), &hub, server.as_ref()).await;
+    assert!(kick_out.contains(&format!("#{n1_id}")));
+
+    let disc = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut hr))
+        .await
+        .expect("host gets PeerDisconnected after kick")
+        .expect("read frame");
+    assert!(matches!(
+        disc,
+        Some(ControlMsg::PeerDisconnected { peer_id, .. }) if peer_id == n1_id
+    ));
+    // Node1's QUIC connection must be closed
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), c_n1.closed())
+            .await
+            .is_ok()
+    );
+
+    // 2. `set max_connections 2` updates ArcSwap lock-free
+    let (mc_out, _) = execute_console_command(
+        ConsoleCommand::SetMaxConnections(2),
+        &hub,
+        server.as_ref(),
+    )
+    .await;
+    assert!(mc_out.contains("2"));
+    assert_eq!(hub.config().snapshot().max_total_connections, 2);
+
+    // 3. `ban <ip>` / `unban <ip>` live manual blocklist
+    let test_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let (ban_out, _) =
+        execute_console_command(ConsoleCommand::Ban(test_ip), &hub, server.as_ref()).await;
+    assert!(ban_out.contains("Banned"));
+    assert_eq!(
+        hub.rate_limiter().check_connection(test_ip),
+        RateLimitDecision::Drop
+    );
+
+    let (unban_out, _) =
+        execute_console_command(ConsoleCommand::Unban(test_ip), &hub, server.as_ref()).await;
+    assert!(unban_out.contains("Unbanned"));
+    assert_eq!(
+        hub.rate_limiter().check_connection(test_ip),
+        RateLimitDecision::Allow
+    );
+
+    // 4. `reload` updates config live from disk WITHOUT dropping active Host connection!
+    std::fs::write(
+        &yaml_path,
+        r#"
+bind_ip: "127.0.0.1"
+bind_port: 9999
+max_total_connections: 64
+max_peers_per_channel: 12
+local_open: true
+nickname_policy: hub_visible
+rate_limit_capacity: 75.0
+rate_limit_refill_per_sec: 15.0
+"#,
+    )
+    .expect("rewrite orbin.yaml");
+
+    let (reload_out, _) =
+        execute_console_command(ConsoleCommand::Reload, &hub, server.as_ref()).await;
+    assert!(reload_out.contains("Reloaded"));
+    let updated = hub.config().snapshot();
+    assert_eq!(updated.max_total_connections, 64);
+    assert_eq!(updated.max_peers_per_channel, 12);
+    assert_eq!(updated.nickname_policy, NicknamePolicy::HubVisible);
+    assert_eq!(hub.rate_limiter().current_limits(), (75.0, 15.0));
+    // Active Host connection is STILL alive after reload!
+    assert!(c_host.close_reason().is_none());
+
+    // 5. `close-channel <ch1>` disconnects Host and removes the channel
+    let (close_out, _) = execute_console_command(
+        ConsoleCommand::CloseChannel(ch1.clone()),
+        &hub,
+        server.as_ref(),
+    )
+    .await;
+    assert!(close_out.contains("Closed channel"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), c_host.closed())
+            .await
+            .is_ok()
+    );
+    assert!(hub.status_snapshot(addr).channels.is_empty());
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

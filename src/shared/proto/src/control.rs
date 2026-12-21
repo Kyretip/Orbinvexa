@@ -1,9 +1,11 @@
 //! Hub control-plane messages (`ControlMsg`).
 //!
-//! Processed by `orbinvexa-hub` for authentication, channel lifecycle, and peer presence.
+//! Processed by `orbinvexa-hub` for capability advertisement, authentication,
+//! channel lifecycle, and peer presence.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 
 use crate::error::ErrorCode;
 
@@ -17,9 +19,51 @@ pub enum PeerRole {
     Node = 1,
 }
 
+/// Hub privacy policy controlling whether the Hub may observe plaintext peer nicknames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum NicknamePolicy {
+    /// Zero-trust default: Hub NEVER requests, stores, or logs peer nicknames.
+    #[default]
+    Blind = 0,
+    /// Optional enterprise/IT mode: Hub requests nicknames to label devices in admin `status`.
+    HubVisible = 1,
+}
+
+impl fmt::Display for NicknamePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blind => write!(f, "blind"),
+            Self::HubVisible => write!(f, "hub_visible"),
+        }
+    }
+}
+
+impl FromStr for NicknamePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blind" => Ok(Self::Blind),
+            "hub_visible" | "hub-visible" => Ok(Self::HubVisible),
+            other => Err(format!(
+                "invalid nickname_policy '{other}' (expected 'blind' or 'hub_visible')"
+            )),
+        }
+    }
+}
+
 /// Control-plane messages exchanged between Clients and `orbinvexa-hub`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMsg {
+    /// Mandatory Hub capability advertisement sent immediately when Control Stream 0 opens.
+    /// Clients inspect this BEFORE authenticating or joining any channel.
+    ServerCapabilities {
+        protocol_version: u16,
+        nickname_policy: NicknamePolicy,
+    },
+
     /// Initial authentication request (optional Host authorization token and Hub access password).
     AuthRequest {
         token: Option<String>,
@@ -53,6 +97,9 @@ pub enum ControlMsg {
         channel_id: String,
         password: Option<String>,
         role: PeerRole,
+        /// Plaintext nickname sent ONLY when Hub advertises `NicknamePolicy::HubVisible`.
+        /// Must always be `None` under `NicknamePolicy::Blind`.
+        nickname: Option<String>,
     },
 
     /// Notification emitted when a peer joins a channel.
@@ -60,6 +107,8 @@ pub enum ControlMsg {
         channel_id: String,
         peer_id: u32,
         role: PeerRole,
+        /// Populated ONLY when Hub runs under `NicknamePolicy::HubVisible`.
+        nickname: Option<String>,
     },
 
     /// Notification emitted when a peer disconnects from a channel.
@@ -72,6 +121,14 @@ pub enum ControlMsg {
 impl fmt::Debug for ControlMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ServerCapabilities {
+                protocol_version,
+                nickname_policy,
+            } => f
+                .debug_struct("ServerCapabilities")
+                .field("protocol_version", protocol_version)
+                .field("nickname_policy", nickname_policy)
+                .finish(),
             Self::AuthRequest {
                 token,
                 hub_password,
@@ -116,21 +173,25 @@ impl fmt::Debug for ControlMsg {
                 channel_id,
                 password,
                 role,
+                nickname,
             } => f
                 .debug_struct("JoinChannel")
                 .field("channel_id", channel_id)
                 .field("has_password", &password.is_some())
                 .field("role", role)
+                .field("has_nickname", &nickname.is_some())
                 .finish(),
             Self::PeerJoined {
                 channel_id,
                 peer_id,
                 role,
+                nickname,
             } => f
                 .debug_struct("PeerJoined")
                 .field("channel_id", channel_id)
                 .field("peer_id", peer_id)
                 .field("role", role)
+                .field("has_nickname", &nickname.is_some())
                 .finish(),
             Self::PeerDisconnected { peer_id, reason } => f
                 .debug_struct("PeerDisconnected")

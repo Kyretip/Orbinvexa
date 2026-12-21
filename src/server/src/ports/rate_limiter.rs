@@ -1,4 +1,4 @@
-//! Rate-limiting port for per-IP connection and authentication abuse protection.
+//! Rate-limiting port for per-IP connection, abuse protection, and manual IP banlists.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -16,7 +16,7 @@ pub enum RateLimitDecision {
     Drop,
 }
 
-/// Hexagonal port abstracting IP-based rate-limiting and penalty tracking.
+/// Hexagonal port abstracting IP-based rate-limiting, penalty tracking, and manual IP bans.
 pub trait RateLimiterPort: Send + Sync {
     /// Evaluates whether a new connection from `ip` should be allowed, delayed, or silently dropped.
     fn check_connection(&self, ip: IpAddr) -> RateLimitDecision;
@@ -30,6 +30,25 @@ pub trait RateLimiterPort: Send + Sync {
     /// Hot-reloads the Token Bucket capacity and refill rate at runtime.
     fn update_limits(&self, capacity: f64, refill_per_sec: f64) -> Result<(), HubError>;
 
+    /// Hot-reloads all rate-limiter policy fields during config `reload`.
+    fn update_policy(
+        &self,
+        capacity: f64,
+        refill_per_sec: f64,
+        max_auth_strikes: u32,
+        ban_secs: u64,
+    ) -> Result<(), HubError>;
+
     /// Returns the currently active `(capacity, refill_per_sec)` pair.
     fn current_limits(&self) -> (f64, f64);
+
+    /// Adds `ip` to the live manual blocklist (silently dropped like rate-limit bans).
+    fn ban_ip(&self, ip: IpAddr);
+
+    /// Removes `ip` from the live manual blocklist (and clears any active temporary ban).
+    /// Returns `true` if `ip` was previously banned.
+    fn unban_ip(&self, ip: IpAddr) -> bool;
+
+    /// Returns the sorted list of manually banned IPs.
+    fn banned_ips(&self) -> Vec<IpAddr>;
 }

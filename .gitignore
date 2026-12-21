@@ -43,8 +43,9 @@ test/**/artifacts/
 .env.*
 !.env.example
 
-# Local secrets & test keys
+# Local secrets & persistent TLS keys/certs
 *.pem
 *.key
+*.der
 *.p12
 *.pfx

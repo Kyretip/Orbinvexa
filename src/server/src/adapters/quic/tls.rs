@@ -1,8 +1,17 @@
-//! Self-signed TLS 1.3 certificate generation and fingerprint calculation for `orbinvexa-hub`.
+//! Self-signed and persistent TLS 1.3 certificate management for `orbinvexa-hub`.
+//!
+//! Supports both:
+//! - Persistent PEM/DER certificate + PKCS#8 private key on disk (stable SHA-256 / BLAKE3 pin across restarts)
+//! - Ephemeral in-memory self-signed certificate (`--ephemeral-tls` or when paths are omitted)
+//!
+//! Private key material is scrubbed from RAM via `zeroize` immediately after handoff to `rustls`.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroize;
@@ -27,22 +36,128 @@ pub struct TlsCertInfo {
     pub blake3_fingerprint: String,
     /// Raw DER-encoded X.509 certificate bytes (useful for tests/pinning).
     pub cert_der: Vec<u8>,
+    /// Whether this certificate was loaded from / persisted to disk.
+    pub persistent: bool,
 }
 
-/// Generates a fresh self-signed TLS 1.3 certificate and constructs a `quinn::ServerConfig`.
+/// Generates a fresh ephemeral in-memory self-signed TLS 1.3 certificate and constructs a `quinn::ServerConfig`.
 ///
 /// Private key material is zeroized immediately after handoff to `rustls`.
-#[allow(deprecated)]
 pub fn generate_self_signed_server_config(
     subject_alt_names: Vec<String>,
 ) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let certified = rcgen::generate_simple_self_signed(subject_alt_names)
         .map_err(|err| HubError::Tls(format!("rcgen self-signed cert failed: {err}")))?;
 
     let cert_der_bytes = certified.cert.der().to_vec();
     let mut key_der_bytes = certified.key_pair.serialize_der();
+
+    build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, false)
+}
+
+/// Loads an existing TLS certificate/key pair from disk, or generates and persists a new one
+/// on first launch so the Hub's SHA-256 and BLAKE3 TLS pins remain constant across restarts.
+///
+/// Private key buffers (PEM strings and DER bytes) are zeroized immediately after use.
+pub fn load_or_create_persistent_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+    subject_alt_names: Vec<String>,
+) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
+    let cert_exists = cert_path.exists();
+    let key_exists = key_path.exists();
+
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            let cert_raw = std::fs::read(cert_path).map_err(|err| {
+                HubError::Tls(format!(
+                    "failed to read persistent TLS cert {}: {err}",
+                    cert_path.display()
+                ))
+            })?;
+            let mut key_raw = std::fs::read(key_path).map_err(|err| {
+                HubError::Tls(format!(
+                    "failed to read persistent TLS key {}: {err}",
+                    key_path.display()
+                ))
+            })?;
+
+            let cert_der_bytes = decode_pem_or_der(&cert_raw, "CERTIFICATE")?;
+            let key_der_res = decode_pem_or_der(&key_raw, "PRIVATE KEY");
+            key_raw.zeroize();
+            let mut key_der_bytes = key_der_res?;
+
+            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true)
+        }
+        (false, false) => {
+            let certified = rcgen::generate_simple_self_signed(subject_alt_names)
+                .map_err(|err| HubError::Tls(format!("rcgen self-signed cert failed: {err}")))?;
+
+            if let Some(parent) = cert_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    HubError::Tls(format!(
+                        "failed to create cert directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            if let Some(parent) = key_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    HubError::Tls(format!(
+                        "failed to create key directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+
+            let cert_pem = certified.cert.pem();
+            let mut key_pem = certified.key_pair.serialize_pem();
+
+            std::fs::write(cert_path, cert_pem.as_bytes()).map_err(|err| {
+                key_pem.zeroize();
+                HubError::Tls(format!(
+                    "failed to write persistent TLS cert {}: {err}",
+                    cert_path.display()
+                ))
+            })?;
+
+            let write_key_res = std::fs::write(key_path, key_pem.as_bytes());
+            key_pem.zeroize();
+            write_key_res.map_err(|err| {
+                HubError::Tls(format!(
+                    "failed to write persistent TLS key {}: {err}",
+                    key_path.display()
+                ))
+            })?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            }
+
+            let cert_der_bytes = certified.cert.der().to_vec();
+            let mut key_der_bytes = certified.key_pair.serialize_der();
+
+            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true)
+        }
+        (true, false) | (false, true) => Err(HubError::Tls(format!(
+            "partial persistent TLS keypair detected (cert exists={cert_exists}, key exists={key_exists}); provide both or remove the orphan file"
+        ))),
+    }
+}
+
+#[allow(deprecated)]
+fn build_quinn_server_config(
+    cert_der_bytes: Vec<u8>,
+    key_der_bytes: &mut Vec<u8>,
+    persistent: bool,
+) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let sha256_fingerprint = format_sha256_fingerprint(&cert_der_bytes);
     let blake3_fingerprint = crypto::hash_bytes(&cert_der_bytes).to_hex();
@@ -80,8 +195,55 @@ pub fn generate_self_signed_server_config(
             sha256_fingerprint,
             blake3_fingerprint,
             cert_der: cert_der_bytes,
+            persistent,
         },
     ))
+}
+
+/// Decodes either a PEM-armored block or raw DER bytes.
+fn decode_pem_or_der(raw: &[u8], expected_label: &str) -> Result<Vec<u8>, HubError> {
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains("-----BEGIN ")
+    {
+        let mut inside = false;
+        let mut b64 = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----") {
+                if !trimmed.contains(expected_label) {
+                    return Err(HubError::Tls(format!(
+                        "unexpected PEM header '{trimmed}' (expected {expected_label})"
+                    )));
+                }
+                inside = true;
+                continue;
+            }
+            if trimmed.starts_with("-----END ") && trimmed.ends_with("-----") {
+                break;
+            }
+            if inside && !trimmed.is_empty() {
+                b64.push_str(trimmed);
+            }
+        }
+        let decoded = BASE64_STD
+            .decode(b64.as_bytes())
+            .map_err(|err| HubError::Tls(format!("invalid PEM base64 for {expected_label}: {err}")));
+        b64.zeroize();
+        let bytes = decoded?;
+        if bytes.is_empty() {
+            return Err(HubError::Tls(format!(
+                "empty PEM block for {expected_label}"
+            )));
+        }
+        return Ok(bytes);
+    }
+
+    if raw.is_empty() {
+        return Err(HubError::Tls(format!(
+            "empty DER file for {expected_label}"
+        )));
+    }
+    Ok(raw.to_vec())
 }
 
 fn format_sha256_fingerprint(der: &[u8]) -> String {

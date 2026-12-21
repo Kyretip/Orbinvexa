@@ -1,12 +1,16 @@
 //! Runtime-updatable Hub configuration backed by `ArcSwap`.
+//!
+//! Configuration precedence:
+//! `CLI arguments > Environment variables (ORBINVEXA_*) > orbin.yaml / .orbin / hub.toml > Secure Defaults`.
 
 use arc_swap::ArcSwap;
 use crypto::PasswordHasherPort;
+use proto::NicknamePolicy;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -74,7 +78,7 @@ impl fmt::Debug for MasterToken {
     }
 }
 
-/// Deserializable TOML representation (`hub.toml`).
+/// Deserializable configuration file representation (`orbin.yaml`, `.orbin`, or legacy `hub.toml`).
 #[derive(Debug, Default, Deserialize)]
 pub struct HubFileConfig {
     pub bind_ip: Option<IpAddr>,
@@ -85,26 +89,81 @@ pub struct HubFileConfig {
     pub host_master_token: Option<String>,
     pub require_hub_auth: Option<bool>,
     pub hub_password: Option<String>,
+    pub local_open: Option<bool>,
     pub rate_limit_capacity: Option<f64>,
     pub rate_limit_refill_per_sec: Option<f64>,
     pub rate_limit_max_auth_strikes: Option<u32>,
     pub rate_limit_ban_secs: Option<u64>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub ephemeral_tls: Option<bool>,
+    pub nickname_policy: Option<NicknamePolicy>,
+}
+
+/// Wrapper allowing a unified `orbin.yaml` file to place Hub settings either under `hub:` or at top level.
+#[derive(Debug, Default, Deserialize)]
+struct UnifiedYamlHubWrapper {
+    pub hub: Option<HubFileConfig>,
+    #[serde(flatten)]
+    pub flat: HubFileConfig,
 }
 
 impl HubFileConfig {
-    /// Loads a `hub.toml` file from disk.
+    /// Discovers a default configuration file in the working directory:
+    /// `orbin.yaml` -> `.orbin` -> `hub.toml`.
+    pub fn discover_default_path() -> Option<PathBuf> {
+        for candidate in ["orbin.yaml", ".orbin", "hub.toml"] {
+            let path = PathBuf::from(candidate);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Loads a Hub config file from disk.
+    ///
+    /// - `.toml` files use legacy `hub.toml` parsing for full backward compatibility.
+    /// - All other extensions (`orbin.yaml`, `.yml`, `.orbin`, etc.) use YAML parsing
+    ///   and support both flat keys and a nested `hub:` section.
     pub fn load_from_path(path: &Path) -> Result<Self, HubError> {
         let content = std::fs::read_to_string(path).map_err(|err| {
             HubError::Config(format!("failed to read {}: {err}", path.display()))
         })?;
-        toml::from_str(&content)
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false);
+
+        if is_toml {
+            Self::parse_toml(&content, path)
+        } else {
+            Self::parse_yaml(&content, path)
+        }
+    }
+
+    /// Parses legacy TOML content into [`HubFileConfig`].
+    pub fn parse_toml(content: &str, path: &Path) -> Result<Self, HubError> {
+        toml::from_str(content)
             .map_err(|err| HubError::Config(format!("failed to parse {}: {err}", path.display())))
+    }
+
+    /// Parses YAML (`orbin.yaml` / `.orbin`) content into [`HubFileConfig`].
+    pub fn parse_yaml(content: &str, path: &Path) -> Result<Self, HubError> {
+        if content.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let wrapper: UnifiedYamlHubWrapper = serde_yaml_ng::from_str(content)
+            .map_err(|err| HubError::Config(format!("failed to parse {}: {err}", path.display())))?;
+        Ok(wrapper.hub.unwrap_or(wrapper.flat))
     }
 }
 
-/// CLI override layer applied on top of `hub.toml` and secure defaults.
+/// CLI/environment override layer applied on top of `orbin.yaml` / `hub.toml` and secure defaults.
 #[derive(Debug, Default)]
 pub struct HubCliOverrides {
+    pub config_path: Option<PathBuf>,
     pub bind_ip: Option<IpAddr>,
     pub bind_port: Option<u16>,
     pub max_total_connections: Option<usize>,
@@ -118,11 +177,16 @@ pub struct HubCliOverrides {
     pub rate_limit_refill_per_sec: Option<f64>,
     pub rate_limit_max_auth_strikes: Option<u32>,
     pub rate_limit_ban_secs: Option<u64>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub ephemeral_tls: bool,
+    pub nickname_policy: Option<NicknamePolicy>,
 }
 
 /// Active immutable snapshot of `orbinvexa-hub` configuration.
 #[derive(Debug, Clone)]
 pub struct HubConfig {
+    pub config_path: Option<PathBuf>,
     pub bind_ip: IpAddr,
     pub bind_port: u16,
     pub max_total_connections: usize,
@@ -137,11 +201,16 @@ pub struct HubConfig {
     pub rate_limit_refill_per_sec: f64,
     pub rate_limit_max_auth_strikes: u32,
     pub rate_limit_ban_secs: u64,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub ephemeral_tls: bool,
+    pub nickname_policy: NicknamePolicy,
 }
 
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
+            config_path: None,
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             bind_port: 4433,
             max_total_connections: 1024,
@@ -156,6 +225,10 @@ impl Default for HubConfig {
             rate_limit_refill_per_sec: DEFAULT_RATE_LIMIT_REFILL_PER_SEC,
             rate_limit_max_auth_strikes: DEFAULT_RATE_LIMIT_MAX_AUTH_STRIKES,
             rate_limit_ban_secs: DEFAULT_RATE_LIMIT_BAN_SECS,
+            tls_cert_path: None,
+            tls_key_path: None,
+            ephemeral_tls: false,
+            nickname_policy: NicknamePolicy::Blind,
         }
     }
 }
@@ -165,6 +238,17 @@ impl HubConfig {
     #[inline]
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind_ip, self.bind_port)
+    }
+
+    /// Returns `Some((cert_path, key_path))` when persistent TLS is configured and not forced ephemeral.
+    pub fn persistent_tls_paths(&self) -> Option<(&Path, &Path)> {
+        if self.ephemeral_tls {
+            return None;
+        }
+        match (&self.tls_cert_path, &self.tls_key_path) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            _ => None,
+        }
     }
 
     /// Validates domain invariants on configuration values.
@@ -209,13 +293,19 @@ impl HubConfig {
                 "rate_limit_ban_secs must be at least 1".to_string(),
             ));
         }
+        if !self.ephemeral_tls && (self.tls_cert_path.is_some() ^ self.tls_key_path.is_some()) {
+            return Err(HubError::Config(
+                "both tls_cert_path and tls_key_path must be specified together for persistent TLS"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
-    /// Builds a validated `HubConfig` by layering optional `hub.toml` and CLI overrides.
+    /// Builds a validated `HubConfig` by layering optional `orbin.yaml` / `hub.toml` and CLI/Env overrides.
     ///
-    /// - Defaults to secure mode (`require_host_auth = true`), auto-generating a random
-    ///   48-char master token if none is supplied.
+    /// - Defaults to secure mode (`require_host_auth = true`, `nickname_policy = blind`),
+    ///   auto-generating a random 48-char master token if none is supplied.
     /// - Hashes any configured `hub_password` via `Argon2id` and scrubs plaintext immediately.
     /// - `--local-open` explicitly disables both Host Auth and Hub Auth for trusted LAN use.
     pub fn from_layers(
@@ -223,9 +313,13 @@ impl HubConfig {
         overrides: HubCliOverrides,
         hasher: &dyn PasswordHasherPort,
     ) -> Result<Self, HubError> {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            config_path: overrides.config_path,
+            ..Self::default()
+        };
         let mut raw_hub_password: Option<String> = None;
         let mut explicit_require_hub_auth: Option<bool> = None;
+        let mut local_open = false;
 
         if let Some(f) = file {
             if let Some(v) = f.bind_ip {
@@ -252,6 +346,9 @@ impl HubConfig {
             if let Some(v) = f.hub_password {
                 raw_hub_password = Some(v);
             }
+            if let Some(v) = f.local_open {
+                local_open = v;
+            }
             if let Some(v) = f.rate_limit_capacity {
                 cfg.rate_limit_capacity = v;
             }
@@ -263,6 +360,22 @@ impl HubConfig {
             }
             if let Some(v) = f.rate_limit_ban_secs {
                 cfg.rate_limit_ban_secs = v;
+            }
+            if let Some(v) = f.tls_cert_path
+                && !v.as_os_str().is_empty()
+            {
+                cfg.tls_cert_path = Some(v);
+            }
+            if let Some(v) = f.tls_key_path
+                && !v.as_os_str().is_empty()
+            {
+                cfg.tls_key_path = Some(v);
+            }
+            if let Some(v) = f.ephemeral_tls {
+                cfg.ephemeral_tls = v;
+            }
+            if let Some(v) = f.nickname_policy {
+                cfg.nickname_policy = v;
             }
         }
 
@@ -290,6 +403,9 @@ impl HubConfig {
         if let Some(v) = overrides.hub_password {
             raw_hub_password = Some(v);
         }
+        if overrides.local_open {
+            local_open = true;
+        }
         if let Some(v) = overrides.rate_limit_capacity {
             cfg.rate_limit_capacity = v;
         }
@@ -302,8 +418,24 @@ impl HubConfig {
         if let Some(v) = overrides.rate_limit_ban_secs {
             cfg.rate_limit_ban_secs = v;
         }
+        if let Some(v) = overrides.tls_cert_path
+            && !v.as_os_str().is_empty()
+        {
+            cfg.tls_cert_path = Some(v);
+        }
+        if let Some(v) = overrides.tls_key_path
+            && !v.as_os_str().is_empty()
+        {
+            cfg.tls_key_path = Some(v);
+        }
+        if overrides.ephemeral_tls {
+            cfg.ephemeral_tls = true;
+        }
+        if let Some(v) = overrides.nickname_policy {
+            cfg.nickname_policy = v;
+        }
 
-        if overrides.local_open {
+        if local_open {
             cfg.local_open = true;
             cfg.require_host_auth = false;
             cfg.require_hub_auth = false;
@@ -365,6 +497,21 @@ impl SharedHubConfig {
         self.inner.load_full()
     }
 
+    /// Atomically updates the global `max_total_connections` limit at runtime.
+    pub fn set_max_total_connections(&self, max_connections: usize) -> Result<usize, HubError> {
+        if max_connections == 0 {
+            return Err(HubError::Config(
+                "max_total_connections must be at least 1".to_string(),
+            ));
+        }
+        self.inner.rcu(|current| {
+            let mut next = (**current).clone();
+            next.max_total_connections = max_connections;
+            next
+        });
+        Ok(max_connections)
+    }
+
     /// Atomically updates the global `max_peers_per_channel` limit at runtime.
     pub fn set_max_peers_per_channel(&self, max_peers: u16) -> Result<u16, HubError> {
         if max_peers < 2 {
@@ -381,7 +528,11 @@ impl SharedHubConfig {
     }
 
     /// Atomically updates rate-limiter `capacity` and `refill_per_sec` at runtime.
-    pub fn set_rate_limit(&self, capacity: f64, refill_per_sec: f64) -> Result<(f64, f64), HubError> {
+    pub fn set_rate_limit(
+        &self,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> Result<(f64, f64), HubError> {
         if !capacity.is_finite() || capacity <= 0.0 {
             return Err(HubError::Config(
                 "rate_limit_capacity must be a positive finite number".to_string(),
@@ -406,6 +557,31 @@ impl SharedHubConfig {
         self.inner.rcu(|current| {
             let mut next = (**current).clone();
             next.bind_port = new_port;
+            next
+        });
+    }
+
+    /// Atomically applies a reloaded configuration file without disrupting active socket bindings
+    /// or TLS listener identity.
+    pub fn apply_reloaded(&self, reloaded: HubConfig) {
+        self.inner.rcu(|current| {
+            let mut next = reloaded.clone();
+            next.bind_ip = current.bind_ip;
+            next.bind_port = current.bind_port;
+            next.tls_cert_path = current.tls_cert_path.clone();
+            next.tls_key_path = current.tls_key_path.clone();
+            next.ephemeral_tls = current.ephemeral_tls;
+            if next.config_path.is_none() {
+                next.config_path = current.config_path.clone();
+            }
+            // Preserve the auto-generated master token if the reloaded file still requires host auth
+            // without specifying a static master token.
+            if next.auto_generated_master_token
+                && current.host_master_token.is_some()
+                && current.auto_generated_master_token
+            {
+                next.host_master_token = current.host_master_token.clone();
+            }
             next
         });
     }

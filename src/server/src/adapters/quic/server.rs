@@ -11,7 +11,9 @@ use tracing::{debug, info, warn};
 use crate::adapters::quic::framing::{
     read_control_frame, read_relay_header, write_control_frame, write_relay_header,
 };
-use crate::adapters::quic::tls::{TlsCertInfo, generate_self_signed_server_config};
+use crate::adapters::quic::tls::{
+    TlsCertInfo, generate_self_signed_server_config, load_or_create_persistent_server_config,
+};
 use crate::application::HubService;
 use crate::error::HubError;
 use crate::ports::{BoxFuture, PeerControlSink, RateLimitDecision, RelayEndpointPort};
@@ -45,10 +47,17 @@ pub struct QuicHubServer {
 }
 
 impl QuicHubServer {
-    /// Generates a self-signed TLS 1.3 cert, binds the initial QUIC UDP socket, and starts accepting.
+    /// Loads persistent TLS cert/key (if configured) or generates an ephemeral self-signed TLS 1.3 cert,
+    /// binds the initial QUIC UDP socket, and starts accepting connections.
     pub fn bind(hub: Arc<HubService>, subject_alt_names: Vec<String>) -> Result<Arc<Self>, HubError> {
-        let (server_config, cert_info) = generate_self_signed_server_config(subject_alt_names)?;
-        let bind_addr = hub.config().snapshot().socket_addr();
+        let cfg = hub.config().snapshot();
+        let (server_config, cert_info) =
+            if let Some((cert_path, key_path)) = cfg.persistent_tls_paths() {
+                load_or_create_persistent_server_config(cert_path, key_path, subject_alt_names)?
+            } else {
+                generate_self_signed_server_config(subject_alt_names)?
+            };
+        let bind_addr = cfg.socket_addr();
         let endpoint = quinn::Endpoint::server(server_config.clone(), bind_addr)
             .map_err(|err| HubError::Transport(format!("failed to bind {bind_addr}: {err}")))?;
         let local_addr = endpoint
@@ -201,7 +210,24 @@ impl QuicHubServer {
         ctrl_tx: mpsc::Sender<ControlMsg>,
         mut ctrl_rx: mpsc::Receiver<ControlMsg>,
     ) -> String {
-        // Stream 0: First bidirectional stream is dedicated to the Hub Control Plane.
+        // Mandatory transparency advertisement: immediately push ServerCapabilities over a
+        // server-initiated QUIC uni stream BEFORE the client sends any auth, channel, or metadata.
+        // (In QUIC, client `open_bi()` is lazy until the client writes; server `open_uni()`
+        // delivers capabilities proactively right after TLS 1.3 handshake.)
+        let capabilities = ControlMsg::ServerCapabilities {
+            protocol_version: proto::PROTOCOL_VERSION,
+            nickname_policy: self.hub.config().snapshot().nickname_policy,
+        };
+        let mut cap_send = match connection.open_uni().await {
+            Ok(s) => s,
+            Err(err) => return format!("failed to open capabilities stream: {err}"),
+        };
+        if let Err(err) = write_control_frame(&mut cap_send, &capabilities).await {
+            return format!("failed to send ServerCapabilities: {err}");
+        }
+        let _ = cap_send.finish();
+
+        // Stream 0: First client-initiated bidirectional stream is dedicated to the Hub Control Plane.
         let (mut ctrl_send, mut ctrl_recv) = match connection.accept_bi().await {
             Ok(streams) => streams,
             Err(err) => return format!("control stream closed: {err}"),
@@ -456,6 +482,15 @@ impl RelayEndpointPort for QuicHubServer {
             info!(%actual_addr, "rebound QUIC endpoint; draining previous endpoint gracefully");
             Ok(actual_addr)
         })
+    }
+
+    fn disconnect_peer(&self, peer_id: PeerId, reason: &str) -> bool {
+        if let Some((_, conn)) = self.peer_connections.remove(&peer_id) {
+            conn.close(7u32.into(), reason.as_bytes());
+            true
+        } else {
+            false
+        }
     }
 }
 
