@@ -33,7 +33,11 @@ pub use domain::{
 pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
 pub use session::E2eStreamSession;
-pub use transfer::{handle_incoming_transfer, hash_local_file};
+pub use transfer::{
+    COMPRESSION_MIN_FILE_BYTES, MAX_TRANSFER_CHUNK_BYTES, TransferOptions,
+    handle_incoming_transfer, hash_local_file, pull_file_over_session_with_options,
+    push_file_over_session_with_options,
+};
 
 /// Returns the active `(protocol_version, crypto_suite_version)` tuple.
 pub const fn core_versions() -> (u16, u16) {

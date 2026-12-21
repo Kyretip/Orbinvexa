@@ -248,6 +248,10 @@ enum Commands {
 
         /// Destination path on the local machine.
         local_path: PathBuf,
+
+        /// Disable automatic client-side adaptive LZ4 compression for this transfer.
+        #[arg(long, default_value_t = false)]
+        no_compress: bool,
     },
 
     /// Upload a local file on an isolated QUIC stream with resume and BLAKE3 verification.
@@ -261,6 +265,10 @@ enum Commands {
         /// Chunk size in bytes (default: 262144 = 256 KiB).
         #[arg(long, default_value_t = DEFAULT_TRANSFER_CHUNK_SIZE)]
         chunk_size: usize,
+
+        /// Disable automatic client-side adaptive LZ4 compression for this transfer.
+        #[arg(long, default_value_t = false)]
+        no_compress: bool,
     },
 }
 
@@ -484,6 +492,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 Commands::Pull {
                     remote_path,
                     local_path,
+                    no_compress,
                 } => {
                     let abs_local = absolutize_local_path(&local_path)?;
                     let mut out = execute_via_daemon(
@@ -494,6 +503,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             wait_secs,
                             remote_path,
                             local_path: abs_local,
+                            no_compress,
                         },
                         started,
                     )
@@ -507,6 +517,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                     local_path,
                     remote_path,
                     chunk_size,
+                    no_compress,
                 } => {
                     let abs_local = absolutize_local_path(&local_path)?;
                     let mut out = execute_via_daemon(
@@ -518,6 +529,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             local_path: abs_local,
                             remote_path,
                             chunk_size: Some(chunk_size),
+                            no_compress,
                         },
                         started,
                     )
@@ -657,14 +669,27 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
         Commands::Pull {
             remote_path,
             local_path,
+            no_compress,
         } => {
             let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
-            let report = client.pull(target, remote_path, &local_path).await?;
+            let report = client
+                .pull_with_options(
+                    target,
+                    remote_path,
+                    &local_path,
+                    orbinvexa_client_core::TransferOptions {
+                        chunk_size: resolved.chunk_size,
+                        allow_compression: !no_compress,
+                    },
+                )
+                .await?;
             Ok(AgentJsonOutput::success(
                 format!(
-                    "pulled={} bytes_transferred={} total={} resumed_from={} blake3={} verified={}",
+                    "pulled={} bytes_transferred={} wire_bytes={} compressed={} total={} resumed_from={} blake3={} verified={}",
                     report.path,
                     report.bytes_transferred,
+                    report.wire_bytes_transferred,
+                    report.compression_used,
                     report.total_bytes,
                     report.resumed_from,
                     report.blake3_hex,
@@ -679,15 +704,28 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             local_path,
             remote_path,
             chunk_size,
+            no_compress,
         } => {
             client.set_chunk_size(chunk_size);
             let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
-            let report = client.push(target, &local_path, remote_path).await?;
+            let report = client
+                .push_with_options(
+                    target,
+                    &local_path,
+                    remote_path,
+                    orbinvexa_client_core::TransferOptions {
+                        chunk_size,
+                        allow_compression: !no_compress,
+                    },
+                )
+                .await?;
             Ok(AgentJsonOutput::success(
                 format!(
-                    "pushed={} bytes_transferred={} total={} resumed_from={} blake3={} verified={}",
+                    "pushed={} bytes_transferred={} wire_bytes={} compressed={} total={} resumed_from={} blake3={} verified={}",
                     report.path,
                     report.bytes_transferred,
+                    report.wire_bytes_transferred,
+                    report.compression_used,
                     report.total_bytes,
                     report.resumed_from,
                     report.blake3_hex,
@@ -861,6 +899,26 @@ mod tests {
                 .expect("down")
                 .command,
             Commands::Down
+        ));
+
+        // `push --no-compress` and `pull --no-compress`
+        assert!(matches!(
+            Cli::try_parse_from(["orbinvexa", "push", "a.bin", "/tmp/a.bin", "--no-compress"])
+                .expect("push --no-compress")
+                .command,
+            Commands::Push {
+                no_compress: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["orbinvexa", "pull", "/tmp/a.bin", "a.bin", "--no-compress"])
+                .expect("pull --no-compress")
+                .command,
+            Commands::Pull {
+                no_compress: true,
+                ..
+            }
         ));
     }
 

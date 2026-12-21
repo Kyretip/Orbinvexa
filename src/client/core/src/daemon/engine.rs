@@ -34,7 +34,9 @@ use crate::domain::{
 use crate::error::ClientError;
 use crate::ports::TransportPort;
 use crate::session::E2eStreamSession;
-use crate::transfer::{pull_file_over_session, push_file_over_session};
+use crate::transfer::{
+    TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+};
 
 /// Channel initialization strategy when bringing up the persistent daemon (`orbinvexa up`).
 #[derive(Clone)]
@@ -619,7 +621,18 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             wait_secs,
             remote_path,
             local_path,
-        } => match execute_mux_pull(shared, peer, node, wait_secs, remote_path, &local_path).await {
+            no_compress,
+        } => match execute_mux_pull(
+            shared,
+            peer,
+            node,
+            wait_secs,
+            remote_path,
+            &local_path,
+            no_compress,
+        )
+        .await
+        {
             Ok(report) => IpcResponse::Transfer(report),
             Err(err) => ipc_err(err),
         },
@@ -630,6 +643,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             local_path,
             remote_path,
             chunk_size,
+            no_compress,
         } => {
             match execute_mux_push(
                 shared,
@@ -639,6 +653,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
                 &local_path,
                 remote_path,
                 chunk_size,
+                no_compress,
             )
             .await
             {
@@ -941,6 +956,7 @@ async fn execute_mux_pull(
     wait_secs: u64,
     remote_path: String,
     local_path: &Path,
+    no_compress: bool,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let stream = shared
@@ -949,11 +965,21 @@ async fn execute_mux_pull(
         .await?;
     let mut session =
         E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
-    let result = pull_file_over_session(&mut session, remote_path, local_path).await;
+    let result = pull_file_over_session_with_options(
+        &mut session,
+        remote_path,
+        local_path,
+        TransferOptions {
+            chunk_size: shared.default_chunk_size,
+            allow_compression: !no_compress,
+        },
+    )
+    .await;
     session.shutdown().await;
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_mux_push(
     shared: &Arc<DaemonShared>,
     peer: Option<u32>,
@@ -962,6 +988,7 @@ async fn execute_mux_push(
     local_path: &Path,
     remote_path: String,
     chunk_size: Option<usize>,
+    no_compress: bool,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let effective_chunk = chunk_size
@@ -973,8 +1000,16 @@ async fn execute_mux_push(
         .await?;
     let mut session =
         E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
-    let result =
-        push_file_over_session(&mut session, local_path, remote_path, effective_chunk).await;
+    let result = push_file_over_session_with_options(
+        &mut session,
+        local_path,
+        remote_path,
+        TransferOptions {
+            chunk_size: effective_chunk,
+            allow_compression: !no_compress,
+        },
+    )
+    .await;
     session.shutdown().await;
     result
 }

@@ -115,6 +115,23 @@ pub enum E2eMsg {
         code: ErrorCode,
         msg: String,
     },
+
+    /// Sequential LZ4-compressed file data chunk (strictly FileTransfer-only; never used on
+    /// command/control/handshake planes). Receiver MUST validate `uncompressed_len` against
+    /// `MAX_CHUNK_SIZE` and remaining `total_size` BEFORE decompressing (zip-bomb protection).
+    FileChunkCompressed {
+        seq: u64,
+        uncompressed_len: u32,
+        data: Vec<u8>,
+    },
+
+    /// Extended resumable file download initiation with explicit compression preference.
+    /// Legacy `FilePullInit` remains valid and defaults to `allow_compression = true`.
+    FilePullInitV2 {
+        path: String,
+        offset: u64,
+        allow_compression: bool,
+    },
 }
 
 impl fmt::Debug for E2eMsg {
@@ -218,6 +235,25 @@ impl fmt::Debug for E2eMsg {
                 .field("id", id)
                 .field("code", code)
                 .field("msg", msg)
+                .finish(),
+            Self::FileChunkCompressed {
+                seq,
+                uncompressed_len,
+                data,
+            } => f
+                .debug_struct("FileChunkCompressed")
+                .field("seq", seq)
+                .field("uncompressed_len", uncompressed_len)
+                .field("compressed_len", &data.len())
+                .finish(),
+            Self::FilePullInitV2 {
+                offset,
+                allow_compression,
+                ..
+            } => f
+                .debug_struct("FilePullInitV2")
+                .field("offset", offset)
+                .field("allow_compression", allow_compression)
                 .finish(),
         }
     }

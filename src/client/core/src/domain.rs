@@ -132,4 +132,10 @@ pub struct TransferReport {
     pub blake3_hex: String,
     pub verified: bool,
     pub duration_ms: u64,
+    /// Actual payload bytes sent/received on the E2E wire (smaller than `bytes_transferred` when LZ4 engaged).
+    #[serde(default)]
+    pub wire_bytes_transferred: u64,
+    /// Whether adaptive LZ4 chunk compression was used for at least one chunk in this transfer.
+    #[serde(default)]
+    pub compression_used: bool,
 }

@@ -190,6 +190,8 @@ pub enum IpcCommand {
         wait_secs: u64,
         remote_path: String,
         local_path: PathBuf,
+        #[serde(default)]
+        no_compress: bool,
     },
     /// Upload file to a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
     Push {
@@ -199,6 +201,8 @@ pub enum IpcCommand {
         local_path: PathBuf,
         remote_path: String,
         chunk_size: Option<usize>,
+        #[serde(default)]
+        no_compress: bool,
     },
 }
 
