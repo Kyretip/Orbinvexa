@@ -4,15 +4,20 @@
 //! Argon2id password verification, zero-trust nickname policy enforcement,
 //! blind-routing authorization, disconnect broadcasts, and live admin controls.
 
+use arc_swap::ArcSwap;
 use crypto::PasswordHasherPort;
 use dashmap::DashMap;
 use proto::{ChannelId, ControlMsg, ErrorCode, NicknamePolicy, PeerId, PeerRole};
 use rand_core::{OsRng, RngCore};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroize;
 
+use crate::application::PressureController;
 use crate::domain::{
     Channel, ChannelPasswordHash, ChannelRules, ChannelStatusSummary, HubCliOverrides, HubConfig,
     HubFileConfig, HubStatusSnapshot, Peer, PeerStatusSummary, SharedHubConfig,
@@ -20,10 +25,26 @@ use crate::domain::{
 use crate::error::HubError;
 use crate::ports::{PeerControlSink, RateLimitDecision, RateLimiterPort, RelayEndpointPort};
 
-/// Entry binding a domain [`Peer`] to its control notification sink.
+/// Default timeout waiting for an `Argon2id` KDF semaphore permit before returning `ServerBusy`.
+pub const DEFAULT_KDF_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Default minimum idle age before a peer becomes eligible for critical-pressure eviction.
+pub const DEFAULT_PRESSURE_EVICT_MIN_IDLE: Duration = Duration::from_secs(5);
+
+/// Returns current wall-clock timestamp in milliseconds since UNIX epoch.
+#[inline]
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Entry binding a domain [`Peer`] to its control notification sink and lock-free activity clock.
 struct PeerEntry {
     peer: Peer,
     sink: Arc<dyn PeerControlSink>,
+    last_activity_epoch_ms: Arc<AtomicU64>,
 }
 
 /// Transport-agnostic core application service for `orbinvexa-hub`.
@@ -31,6 +52,10 @@ pub struct HubService {
     config: SharedHubConfig,
     hasher: Arc<dyn PasswordHasherPort>,
     rate_limiter: Arc<dyn RateLimiterPort>,
+    pressure: Arc<PressureController>,
+    kdf_semaphore: ArcSwap<Semaphore>,
+    kdf_acquire_timeout: Duration,
+    pressure_evict_min_idle: Duration,
     next_peer_id: AtomicU32,
     peers: DashMap<PeerId, PeerEntry>,
     channels: DashMap<ChannelId, Channel>,
@@ -43,15 +68,37 @@ impl HubService {
         hasher: Arc<dyn PasswordHasherPort>,
         rate_limiter: Arc<dyn RateLimiterPort>,
     ) -> Self {
+        let snap = config.snapshot();
+        let pressure = Arc::new(PressureController::new(
+            snap.max_total_connections,
+            snap.bulk_cap_mbps,
+        ));
+        let kdf_permits = snap.max_concurrent_kdf.max(1);
         Self {
             config,
             hasher,
             rate_limiter,
+            pressure,
+            kdf_semaphore: ArcSwap::from_pointee(Semaphore::new(kdf_permits)),
+            kdf_acquire_timeout: DEFAULT_KDF_ACQUIRE_TIMEOUT,
+            pressure_evict_min_idle: DEFAULT_PRESSURE_EVICT_MIN_IDLE,
             // PeerId(0) is reserved for PeerId::HUB
             next_peer_id: AtomicU32::new(1),
             peers: DashMap::new(),
             channels: DashMap::new(),
         }
+    }
+
+    /// Overrides the KDF semaphore acquisition timeout (useful for deterministic overload tests).
+    pub fn with_kdf_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.kdf_acquire_timeout = timeout;
+        self
+    }
+
+    /// Overrides the minimum idle age required before pressure-based eviction (useful for tests).
+    pub fn with_pressure_evict_min_idle(mut self, min_idle: Duration) -> Self {
+        self.pressure_evict_min_idle = min_idle;
+        self
     }
 
     /// Returns a reference to the shared runtime configuration.
@@ -64,6 +111,31 @@ impl HubService {
     #[inline]
     pub fn rate_limiter(&self) -> &Arc<dyn RateLimiterPort> {
         &self.rate_limiter
+    }
+
+    /// Returns a reference to the autonomous lock-free [`PressureController`].
+    #[inline]
+    pub fn pressure(&self) -> &Arc<PressureController> {
+        &self.pressure
+    }
+
+    /// Returns the lock-free `last_activity_epoch_ms` handle for `peer_id` so relay loops can
+    /// stamp activity without touching `DashMap`.
+    #[inline]
+    pub fn peer_activity_handle(&self, peer_id: PeerId) -> Option<Arc<AtomicU64>> {
+        self.peers
+            .get(&peer_id)
+            .map(|e| Arc::clone(&e.last_activity_epoch_ms))
+    }
+
+    /// Stamps `peer_id`'s `last_activity_epoch_ms` with the current timestamp.
+    #[inline]
+    pub fn touch_peer_activity(&self, peer_id: PeerId) {
+        if let Some(entry) = self.peers.get(&peer_id) {
+            entry
+                .last_activity_epoch_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
+        }
     }
 
     /// Registers a newly accepted peer connection if below `max_total_connections`.
@@ -87,7 +159,17 @@ impl HubService {
         let hub_authed = !cfg.require_hub_auth;
         let host_authed = !cfg.require_host_auth;
         let peer = Peer::new(peer_id, remote_ip, hub_authed, host_authed);
-        self.peers.insert(peer_id, PeerEntry { peer, sink });
+        let last_activity_epoch_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+        self.peers.insert(
+            peer_id,
+            PeerEntry {
+                peer,
+                sink,
+                last_activity_epoch_ms,
+            },
+        );
+        self.pressure
+            .set_connection_counts(self.peers.len(), cfg.max_total_connections);
         Ok(peer_id)
     }
 
@@ -101,7 +183,12 @@ impl HubService {
         msg: ControlMsg,
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let remote_ip = match self.peers.get(&peer_id) {
-            Some(entry) => entry.peer.remote_ip,
+            Some(entry) => {
+                entry
+                    .last_activity_epoch_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
+                entry.peer.remote_ip
+            }
             None => {
                 return (
                     Some(ControlMsg::Error {
@@ -226,6 +313,10 @@ impl HubService {
         let Some((_, entry)) = removed else {
             return;
         };
+        self.pressure.set_connection_counts(
+            self.peers.len(),
+            self.config.snapshot().max_total_connections,
+        );
 
         let Some(channel_id) = entry.peer.channel_id else {
             return;
@@ -298,6 +389,10 @@ impl HubService {
             self.peers.remove(&peer_id);
             let _ = endpoint.disconnect_peer(peer_id, "channel closed by hub administrator");
         }
+        self.pressure.set_connection_counts(
+            self.peers.len(),
+            self.config.snapshot().max_total_connections,
+        );
 
         Ok(count)
     }
@@ -314,7 +409,9 @@ impl HubService {
 
     /// Updates the global `max_total_connections` runtime limit lock-free via `ArcSwap`.
     pub fn set_max_total_connections(&self, max_connections: usize) -> Result<usize, HubError> {
-        self.config.set_max_total_connections(max_connections)
+        let updated = self.config.set_max_total_connections(max_connections)?;
+        self.pressure.set_max_total_connections(updated);
+        Ok(updated)
     }
 
     /// Updates the global `max_peers_per_channel` runtime limit via `ArcSwap`.
@@ -368,6 +465,12 @@ impl HubService {
         self.config.apply_reloaded(reloaded);
 
         let applied = self.config.snapshot();
+        self.pressure
+            .set_connection_counts(self.peers.len(), applied.max_total_connections);
+        self.pressure.set_bulk_cap_mbps(applied.bulk_cap_mbps);
+        self.kdf_semaphore
+            .store(Arc::new(Semaphore::new(applied.max_concurrent_kdf.max(1))));
+
         Ok(format!(
             "Reloaded {} (max_connections={}, max_peers={}, host_auth={}, hub_auth={}, nickname_policy={}, rate_limit={}/{}/s)",
             path.display(),
@@ -433,8 +536,110 @@ impl HubService {
             nickname_policy: cfg.nickname_policy,
             rate_limit_capacity,
             rate_limit_refill_per_sec,
+            pressure_level: self.pressure.level(),
+            active_express_streams: self.pressure.active_express_streams(),
+            active_bulk_streams: self.pressure.active_bulk_streams(),
+            evicted_idle_connections: self.pressure.evicted_idle_connections(),
+            max_concurrent_kdf: cfg.max_concurrent_kdf,
+            bulk_cap_mbps: cfg.bulk_cap_mbps,
+            idle_session_timeout_secs: cfg.idle_session_timeout_secs,
+            evict_idle_under_pressure: cfg.evict_idle_under_pressure,
             banned_ips: self.rate_limiter.banned_ips(),
             channels,
+        }
+    }
+
+    /// Evaluates idle sessions and evicts:
+    /// 1. Any peer exceeding explicit `idle_session_timeout_secs` (if configured), and
+    /// 2. Under critical load (`Red` / `>= 90%` capacity) when `evict_idle_under_pressure = true`,
+    ///    the longest-idle sessions that have been silent longer than `pressure_evict_min_idle`.
+    ///
+    /// Evicted peers receive an explicit `ErrorCode::IdleEvicted` control notice (best-effort)
+    /// and a clear `IdleEvicted` QUIC connection close reason without disturbing active peers.
+    pub fn sweep_idle_peers(&self, endpoint: &dyn RelayEndpointPort) -> Vec<PeerId> {
+        let cfg = self.config.snapshot();
+        let now_ms = now_epoch_ms();
+        let mut evicted_ids = Vec::new();
+        let mut already_marked = HashSet::new();
+
+        // Snapshot peer activity timestamps without holding DashMap shard locks during eviction.
+        let mut peer_activity: Vec<(PeerId, u64)> = self
+            .peers
+            .iter()
+            .map(|e| (*e.key(), e.last_activity_epoch_ms.load(Ordering::Relaxed)))
+            .collect();
+
+        // Phase A: Explicit hard idle session timeout (`idle_session_timeout_secs: Some(N)`).
+        if let Some(timeout_secs) = cfg.idle_session_timeout_secs {
+            let timeout_ms = timeout_secs.saturating_mul(1000);
+            for &(peer_id, last_ms) in &peer_activity {
+                if now_ms.saturating_sub(last_ms) >= timeout_ms {
+                    let reason = format!(
+                        "IdleEvicted: session idle for >= {timeout_secs}s"
+                    );
+                    self.evict_single_idle_peer(peer_id, &reason, endpoint);
+                    already_marked.insert(peer_id);
+                    evicted_ids.push(peer_id);
+                }
+            }
+        }
+
+        // Phase B: Critical-pressure eviction (`Red` or `>= 90%` capacity) when enabled.
+        if cfg.evict_idle_under_pressure && self.pressure.is_critical_pressure() {
+            let min_idle_ms = self
+                .pressure_evict_min_idle
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+
+            peer_activity.retain(|(pid, last_ms)| {
+                !already_marked.contains(pid) && now_ms.saturating_sub(*last_ms) >= min_idle_ms
+            });
+            // Longest-idle peer first (oldest timestamp).
+            peer_activity.sort_by_key(|(pid, last_ms)| (*last_ms, pid.as_u32()));
+
+            let remaining_active = self.peers.len();
+            let target_below = (cfg.max_total_connections.saturating_mul(85)) / 100;
+            let desired_evictions = if remaining_active > target_below {
+                remaining_active.saturating_sub(target_below).max(1)
+            } else {
+                1
+            };
+
+            for (peer_id, _) in peer_activity.into_iter().take(desired_evictions) {
+                let reason = "IdleEvicted: evicted longest-idle session under critical hub load";
+                self.evict_single_idle_peer(peer_id, reason, endpoint);
+                evicted_ids.push(peer_id);
+            }
+        }
+
+        evicted_ids
+    }
+
+    fn evict_single_idle_peer(
+        &self,
+        peer_id: PeerId,
+        reason: &str,
+        endpoint: &dyn RelayEndpointPort,
+    ) {
+        if let Some(entry) = self.peers.get(&peer_id) {
+            entry.sink.send_control(ControlMsg::Error {
+                code: ErrorCode::IdleEvicted,
+                msg: reason.to_string(),
+            });
+        }
+        let _ = endpoint.disconnect_peer(peer_id, reason);
+        self.on_peer_disconnected(peer_id, reason.to_string());
+        self.pressure.inc_evicted_idle_connections();
+    }
+
+    async fn acquire_kdf_permit(&self) -> Result<OwnedSemaphorePermit, ControlMsg> {
+        let sem = self.kdf_semaphore.load_full();
+        match tokio::time::timeout(self.kdf_acquire_timeout, sem.acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(ControlMsg::Error {
+                code: ErrorCode::ServerBusy,
+                msg: "server Argon2id verification queue is busy; retry shortly".to_string(),
+            }),
         }
     }
 
@@ -482,9 +687,15 @@ impl HubService {
                     );
                 };
 
+                let kdf_permit = match self.acquire_kdf_permit().await {
+                    Ok(p) => p,
+                    Err(busy_msg) => return (Some(busy_msg), RateLimitDecision::Allow),
+                };
+
                 let candidate_owned = candidate.to_string();
                 let hasher = Arc::clone(&self.hasher);
                 let verify_res = tokio::task::spawn_blocking(move || {
+                    let _permit = kdf_permit;
                     let mut pw_buf = candidate_owned;
                     let res = hasher.verify_password(&pw_buf, &phc);
                     pw_buf.zeroize();
@@ -634,9 +845,15 @@ impl HubService {
         };
 
         let password_hash = if let Some(pw) = password {
+            let kdf_permit = match self.acquire_kdf_permit().await {
+                Ok(p) => p,
+                Err(busy_msg) => return busy_msg,
+            };
+
             let pw_owned = pw.to_string();
             let hasher = Arc::clone(&self.hasher);
             let hash_res = tokio::task::spawn_blocking(move || {
+                let _permit = kdf_permit;
                 let mut pw_buf = pw_owned;
                 let res = hasher.hash_password(&pw_buf);
                 pw_buf.zeroize();
@@ -783,9 +1000,15 @@ impl HubService {
                 );
             };
 
+            let kdf_permit = match self.acquire_kdf_permit().await {
+                Ok(p) => p,
+                Err(busy_msg) => return (Some(busy_msg), RateLimitDecision::Allow),
+            };
+
             let candidate_owned = candidate.to_string();
             let hasher = Arc::clone(&self.hasher);
             let verify_res = tokio::task::spawn_blocking(move || {
+                let _permit = kdf_permit;
                 let mut pw_buf = candidate_owned;
                 let res = hasher.verify_password(&pw_buf, &phc);
                 pw_buf.zeroize();

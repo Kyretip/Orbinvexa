@@ -15,6 +15,12 @@ pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 256 * 1024;
 pub struct ServerCapabilitiesInfo {
     pub protocol_version: u16,
     pub nickname_policy: NicknamePolicy,
+    /// Optional Hub-enforced hard idle timeout in seconds (`None` = unlimited when healthy).
+    #[serde(default)]
+    pub idle_session_timeout_secs: Option<u64>,
+    /// Whether the Hub evicts longest-idle sessions under critical load pressure.
+    #[serde(default = "proto::default_evict_idle_under_pressure")]
+    pub evict_idle_under_pressure: bool,
 }
 
 /// TLS certificate verification policy when connecting to `orbinvexa-hub`.

@@ -3,8 +3,9 @@
 use dashmap::DashMap;
 use proto::{ControlMsg, PeerId, StreamType};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -12,13 +13,33 @@ use crate::adapters::quic::framing::{
     read_control_frame, read_relay_header, write_control_frame, write_relay_header,
 };
 use crate::adapters::quic::tls::{
-    TlsCertInfo, generate_self_signed_server_config, load_or_create_persistent_server_config,
+    QuicTransportTuning, TlsCertInfo, generate_self_signed_server_config_with_tuning,
+    load_or_create_persistent_server_config_with_tuning,
 };
-use crate::application::HubService;
+use crate::application::hub_service::now_epoch_ms;
+use crate::application::{HubService, PressureController};
 use crate::error::HubError;
 use crate::ports::{BoxFuture, PeerControlSink, RateLimitDecision, RelayEndpointPort};
 
 const CONTROL_CHANNEL_CAPACITY: usize = 128;
+
+/// Fixed single-allocation relay buffer per half-stream (32 KiB) for bounded RAM and direct backpressure.
+const RELAY_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Byte threshold after which an active relay stream transitions from Express to Bulk QoS lane.
+const EXPRESS_TO_BULK_THRESHOLD_BYTES: u64 = 256 * 1024;
+
+/// QUIC send priority for Express streams (RPCs, small frames, initial burst).
+const EXPRESS_STREAM_PRIORITY: i32 = 10;
+
+/// QUIC send priority for Bulk streams (large transfers >= 256 KiB).
+const BULK_STREAM_PRIORITY: i32 = -10;
+
+/// Stream inactivity timeout (Slow-Loris / hung-stream cleanup after 60s of zero byte movement).
+const STREAM_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Periodic sweep interval for idle session timeout and critical-pressure eviction.
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Channel-backed [`PeerControlSink`] forwarding outbound [`ControlMsg`]s to a peer's Stream 0 writer.
 struct ChannelControlSink {
@@ -44,18 +65,33 @@ pub struct QuicHubServer {
     cert_info: TlsCertInfo,
     peer_connections: Arc<DashMap<PeerId, quinn::Connection>>,
     active_endpoint: Mutex<ActiveEndpointHandle>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl QuicHubServer {
     /// Loads persistent TLS cert/key (if configured) or generates an ephemeral self-signed TLS 1.3 cert,
-    /// binds the initial QUIC UDP socket, and starts accepting connections.
+    /// binds the initial QUIC UDP socket with default transport tuning, and starts accepting connections.
     pub fn bind(hub: Arc<HubService>, subject_alt_names: Vec<String>) -> Result<Arc<Self>, HubError> {
+        Self::bind_with_tuning(hub, subject_alt_names, QuicTransportTuning::default())
+    }
+
+    /// Binds the QUIC Hub server with custom [`QuicTransportTuning`] (used by tests needing custom timeouts).
+    pub fn bind_with_tuning(
+        hub: Arc<HubService>,
+        subject_alt_names: Vec<String>,
+        tuning: QuicTransportTuning,
+    ) -> Result<Arc<Self>, HubError> {
         let cfg = hub.config().snapshot();
         let (server_config, cert_info) =
             if let Some((cert_path, key_path)) = cfg.persistent_tls_paths() {
-                load_or_create_persistent_server_config(cert_path, key_path, subject_alt_names)?
+                load_or_create_persistent_server_config_with_tuning(
+                    cert_path,
+                    key_path,
+                    subject_alt_names,
+                    tuning,
+                )?
             } else {
-                generate_self_signed_server_config(subject_alt_names)?
+                generate_self_signed_server_config_with_tuning(subject_alt_names, tuning)?
             };
         let bind_addr = cfg.socket_addr();
         let endpoint = quinn::Endpoint::server(server_config.clone(), bind_addr)
@@ -65,6 +101,7 @@ impl QuicHubServer {
             .map_err(|err| HubError::Transport(format!("local_addr failed: {err}")))?;
 
         let (drain_tx, drain_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let server = Arc::new(Self {
             hub,
@@ -76,9 +113,15 @@ impl QuicHubServer {
                 bind_addr: local_addr,
                 drain_tx,
             }),
+            shutdown_tx,
         });
 
         server.spawn_accept_loop(endpoint, drain_rx);
+        let _lag_handle = server
+            .hub
+            .pressure()
+            .spawn_loop_lag_monitor(shutdown_rx.clone());
+        server.spawn_idle_sweeper(shutdown_rx);
         Ok(server)
     }
 
@@ -88,12 +131,35 @@ impl QuicHubServer {
         &self.cert_info
     }
 
-    /// Gracefully closes the active endpoint on server shutdown.
+    /// Gracefully closes the active endpoint and stops background monitors on server shutdown.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         if let Ok(guard) = self.active_endpoint.lock() {
             let _ = guard.drain_tx.send(true);
             guard.endpoint.close(0u32.into(), b"hub shutdown");
         }
+    }
+
+    fn spawn_idle_sweeper(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(IDLE_SWEEP_INTERVAL) => {
+                        let evicted = server.hub.sweep_idle_peers(server.as_ref());
+                        if !evicted.is_empty() {
+                            debug!(count = evicted.len(), "idle sweeper evicted silent peer(s)");
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn spawn_accept_loop(
@@ -162,6 +228,20 @@ impl QuicHubServer {
             }
         }
 
+        // Stateless QUIC Retry shield: zero extra RTT when Green; under Yellow/Red load, force
+        // source-IP address validation before allocating TLS/handshake memory.
+        if self.hub.pressure().should_require_retry() && !incoming.remote_address_validated() {
+            debug!(
+                %remote_ip,
+                pressure = %self.hub.pressure().level(),
+                "issuing stateless QUIC Retry for unvalidated peer under load"
+            );
+            if let Err(err) = incoming.retry() {
+                debug!(%remote_ip, "stateless QUIC Retry failed: {err}");
+            }
+            return;
+        }
+
         let connecting = match incoming.accept() {
             Ok(c) => c,
             Err(err) => {
@@ -214,9 +294,12 @@ impl QuicHubServer {
         // server-initiated QUIC uni stream BEFORE the client sends any auth, channel, or metadata.
         // (In QUIC, client `open_bi()` is lazy until the client writes; server `open_uni()`
         // delivers capabilities proactively right after TLS 1.3 handshake.)
+        let cfg_snap = self.hub.config().snapshot();
         let capabilities = ControlMsg::ServerCapabilities {
             protocol_version: proto::PROTOCOL_VERSION,
-            nickname_policy: self.hub.config().snapshot().nickname_policy,
+            nickname_policy: cfg_snap.nickname_policy,
+            idle_session_timeout_secs: cfg_snap.idle_session_timeout_secs,
+            evict_idle_under_pressure: cfg_snap.evict_idle_under_pressure,
         };
         let mut cap_send = match connection.open_uni().await {
             Ok(s) => s,
@@ -320,7 +403,7 @@ impl QuicHubServer {
 }
 
 /// Blindly relays a bidirectional encrypted QUIC stream from `sender_id` to `target_id`
-/// using streaming `tokio::io::copy` without touching ciphertext bytes.
+/// using lock-free Express/Bulk QoS streaming with fixed 32 KiB buffers and backpressure.
 async fn relay_bi_stream(
     hub: Arc<HubService>,
     peer_connections: Arc<DashMap<PeerId, quinn::Connection>>,
@@ -349,6 +432,12 @@ async fn relay_bi_stream(
         return;
     }
 
+    let sender_activity = hub.peer_activity_handle(sender_id);
+    let target_activity = hub.peer_activity_handle(target_id);
+    if let Some(ref act) = sender_activity {
+        act.store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
     let target_conn = match peer_connections.get(&target_id) {
         Some(conn) => conn.clone(),
         None => {
@@ -357,7 +446,7 @@ async fn relay_bi_stream(
         }
     };
 
-    let (mut dst_send, mut dst_recv) = match target_conn.open_bi().await {
+    let (mut dst_send, dst_recv) = match target_conn.open_bi().await {
         Ok(streams) => streams,
         Err(err) => {
             debug!(%sender_id, %target_id, "open_bi to target failed: {err}");
@@ -365,6 +454,9 @@ async fn relay_bi_stream(
             return;
         }
     };
+
+    let _ = dst_send.set_priority(EXPRESS_STREAM_PRIORITY);
+    let _ = src_send.set_priority(EXPRESS_STREAM_PRIORITY);
 
     if write_relay_header(&mut dst_send, sender_id, stream_type)
         .await
@@ -374,15 +466,20 @@ async fn relay_bi_stream(
         return;
     }
 
-    // Stream opaque encrypted bytes directly in both directions without decryption.
-    let forward = async {
-        let _ = tokio::io::copy(&mut src_recv, &mut dst_send).await;
-        let _ = dst_send.finish();
-    };
-    let backward = async {
-        let _ = tokio::io::copy(&mut dst_recv, &mut src_send).await;
-        let _ = src_send.finish();
-    };
+    let pressure_fwd = Arc::clone(hub.pressure());
+    let pressure_bwd = Arc::clone(hub.pressure());
+    let s_act_fwd = sender_activity.clone();
+    let t_act_fwd = target_activity.clone();
+
+    // Stream opaque encrypted bytes directly in both directions without decryption or shared locks.
+    let forward = relay_one_way(src_recv, dst_send, pressure_fwd, s_act_fwd, t_act_fwd);
+    let backward = relay_one_way(
+        dst_recv,
+        src_send,
+        pressure_bwd,
+        target_activity,
+        sender_activity,
+    );
 
     tokio::join!(forward, backward);
 }
@@ -410,6 +507,12 @@ async fn relay_uni_stream(
         return;
     }
 
+    let sender_activity = hub.peer_activity_handle(sender_id);
+    let target_activity = hub.peer_activity_handle(target_id);
+    if let Some(ref act) = sender_activity {
+        act.store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
     let target_conn = match peer_connections.get(&target_id) {
         Some(conn) => conn.clone(),
         None => return,
@@ -420,6 +523,8 @@ async fn relay_uni_stream(
         Err(_) => return,
     };
 
+    let _ = dst_send.set_priority(EXPRESS_STREAM_PRIORITY);
+
     if write_relay_header(&mut dst_send, sender_id, stream_type)
         .await
         .is_err()
@@ -427,8 +532,81 @@ async fn relay_uni_stream(
         return;
     }
 
-    let _ = tokio::io::copy(&mut src_recv, &mut dst_send).await;
-    let _ = dst_send.finish();
+    let pressure = Arc::clone(hub.pressure());
+    relay_one_way(src_recv, dst_send, pressure, sender_activity, target_activity).await;
+}
+
+/// Lock-free single-direction blind relay loop with Express -> Bulk QoS promotion,
+/// AIMD/capped Bulk pacing, direct QUIC flow-control backpressure, and 60s inactivity cleanup.
+async fn relay_one_way(
+    mut recv: quinn::RecvStream,
+    mut send: quinn::SendStream,
+    pressure: Arc<PressureController>,
+    src_activity: Option<Arc<AtomicU64>>,
+    dst_activity: Option<Arc<AtomicU64>>,
+) {
+    let _ = send.set_priority(EXPRESS_STREAM_PRIORITY);
+    let mut lane_guard = pressure.track_express_stream();
+    let mut buf = vec![0u8; RELAY_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut is_bulk = false;
+
+    loop {
+        let read_outcome = tokio::time::timeout(STREAM_INACTIVITY_TIMEOUT, recv.read(&mut buf)).await;
+        let n = match read_outcome {
+            Ok(Ok(Some(0))) => continue,
+            Ok(Ok(Some(n))) => n,
+            Ok(Ok(None)) => {
+                let _ = send.finish();
+                break;
+            }
+            Ok(Err(_)) => {
+                let _ = send.reset(9u32.into());
+                break;
+            }
+            Err(_) => {
+                // Stream inactivity timeout (Slow-Loris / stalled stream cleanup).
+                let _ = send.reset(8u32.into());
+                break;
+            }
+        };
+
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if !is_bulk && total_bytes >= EXPRESS_TO_BULK_THRESHOLD_BYTES {
+            is_bulk = true;
+            let _ = send.set_priority(BULK_STREAM_PRIORITY);
+            lane_guard.demote_to_bulk();
+        }
+
+        if is_bulk {
+            let delay = pressure.pace_bulk_delay(n);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        let write_start = if !is_bulk { Some(Instant::now()) } else { None };
+        let write_outcome =
+            tokio::time::timeout(STREAM_INACTIVITY_TIMEOUT, send.write_all(&buf[..n])).await;
+        match write_outcome {
+            Ok(Ok(())) => {
+                if let Some(start) = write_start {
+                    pressure.record_express_write_latency(start.elapsed());
+                }
+                let now_ms = now_epoch_ms();
+                if let Some(ref act) = src_activity {
+                    act.store(now_ms, Ordering::Relaxed);
+                }
+                if let Some(ref act) = dst_activity {
+                    act.store(now_ms, Ordering::Relaxed);
+                }
+            }
+            Ok(Err(_)) | Err(_) => {
+                let _ = send.reset(8u32.into());
+                break;
+            }
+        }
+    }
 }
 
 impl RelayEndpointPort for QuicHubServer {
@@ -507,6 +685,7 @@ impl QuicHubServer {
         let cert_info = self.cert_info.clone();
 
         // Build lightweight worker context sharing the exact same HubService and PeerConnections map.
+        let shutdown_tx = self.shutdown_tx.clone();
         tokio::spawn(async move {
             let worker = Arc::new(Self {
                 hub,
@@ -520,6 +699,7 @@ impl QuicHubServer {
                         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
                     drain_tx: watch::channel(false).0,
                 }),
+                shutdown_tx,
             });
 
             loop {

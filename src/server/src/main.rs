@@ -91,6 +91,22 @@ struct CliArgs {
     /// Hub nickname visibility policy: `blind` (default, zero-trust) or `hub_visible` (enterprise/IT).
     #[arg(long, env = "ORBINVEXA_NICKNAME_POLICY")]
     nickname_policy: Option<NicknamePolicy>,
+
+    /// Optional hard idle session timeout in seconds (default: none — idle peers stay connected when healthy).
+    #[arg(long, env = "ORBINVEXA_IDLE_SESSION_TIMEOUT_SECS")]
+    idle_session_timeout_secs: Option<u64>,
+
+    /// Evict longest-idle sessions under critical load (Red / 90%+ capacity; default: true).
+    #[arg(long, env = "ORBINVEXA_EVICT_IDLE_UNDER_PRESSURE")]
+    evict_idle_under_pressure: Option<bool>,
+
+    /// Optional aggregate Bulk stream bandwidth cap in Mbps (default: unlimited when Green; Express never throttled).
+    #[arg(long, env = "ORBINVEXA_BULK_CAP_MBPS")]
+    bulk_cap_mbps: Option<f64>,
+
+    /// Maximum concurrent Argon2id KDF verifications/hashes (default: available_parallelism.clamp(1, 4).min(2)).
+    #[arg(long, env = "ORBINVEXA_MAX_CONCURRENT_KDF")]
+    max_concurrent_kdf: Option<usize>,
 }
 
 #[tokio::main]
@@ -136,6 +152,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tls_key_path: args.tls_key_path,
             ephemeral_tls: args.ephemeral_tls,
             nickname_policy: args.nickname_policy,
+            idle_session_timeout_secs: args.idle_session_timeout_secs,
+            evict_idle_under_pressure: args.evict_idle_under_pressure,
+            bulk_cap_mbps: args.bulk_cap_mbps,
+            max_concurrent_kdf: args.max_concurrent_kdf,
         },
         hasher.as_ref(),
     )?;
@@ -181,6 +201,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hub_config.rate_limit_refill_per_sec,
         hub_config.rate_limit_max_auth_strikes,
         hub_config.rate_limit_ban_secs
+    );
+    println!(
+        " Armor / QoS : max_kdf={} | bulk_cap={} | idle_timeout={} | evict_under_pressure={}",
+        hub_config.max_concurrent_kdf,
+        hub_config
+            .bulk_cap_mbps
+            .map(|v| format!("{v} Mbps"))
+            .unwrap_or_else(|| "unlimited".to_string()),
+        hub_config
+            .idle_session_timeout_secs
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "none".to_string()),
+        hub_config.evict_idle_under_pressure
     );
     if hub_config.local_open {
         println!(" [WARNING]   : --local-open ACTIVE (Host Auth & Hub Auth DISABLED — trusted LAN only!)");

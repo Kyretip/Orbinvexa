@@ -49,7 +49,7 @@ pub async fn read_control_frame<R: AsyncRead + Unpin>(
     reader.read_exact(&mut payload).await?;
 
     let codec = BincodeCodec::with_limit(MAX_CONTROL_FRAME_BYTES as u64);
-    let msg: ControlMsg = codec.decode(&payload)?;
+    let msg: ControlMsg = codec.decode_control_compat(&payload)?;
     Ok(Some(msg))
 }
 

@@ -27,6 +27,16 @@ pub const DEFAULT_RATE_LIMIT_MAX_AUTH_STRIKES: u32 = 5;
 /// Default IP silent-drop ban duration in seconds.
 pub const DEFAULT_RATE_LIMIT_BAN_SECS: u64 = 30;
 
+/// Safe default concurrency cap for `Argon2id` password hashing/verification (19.5 MiB/call):
+/// `available_parallelism.clamp(1, 4).min(2)` (2 on typical servers, 1 on single-core VMs).
+pub fn default_max_concurrent_kdf() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+        .min(2)
+}
+
 /// Zeroizing wrapper for the Host master authentication token.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterToken(String);
@@ -98,6 +108,10 @@ pub struct HubFileConfig {
     pub tls_key_path: Option<PathBuf>,
     pub ephemeral_tls: Option<bool>,
     pub nickname_policy: Option<NicknamePolicy>,
+    pub idle_session_timeout_secs: Option<u64>,
+    pub evict_idle_under_pressure: Option<bool>,
+    pub bulk_cap_mbps: Option<f64>,
+    pub max_concurrent_kdf: Option<usize>,
 }
 
 /// Wrapper allowing a unified `orbin.yaml` file to place Hub settings either under `hub:` or at top level.
@@ -181,6 +195,10 @@ pub struct HubCliOverrides {
     pub tls_key_path: Option<PathBuf>,
     pub ephemeral_tls: bool,
     pub nickname_policy: Option<NicknamePolicy>,
+    pub idle_session_timeout_secs: Option<u64>,
+    pub evict_idle_under_pressure: Option<bool>,
+    pub bulk_cap_mbps: Option<f64>,
+    pub max_concurrent_kdf: Option<usize>,
 }
 
 /// Active immutable snapshot of `orbinvexa-hub` configuration.
@@ -205,6 +223,10 @@ pub struct HubConfig {
     pub tls_key_path: Option<PathBuf>,
     pub ephemeral_tls: bool,
     pub nickname_policy: NicknamePolicy,
+    pub idle_session_timeout_secs: Option<u64>,
+    pub evict_idle_under_pressure: bool,
+    pub bulk_cap_mbps: Option<f64>,
+    pub max_concurrent_kdf: usize,
 }
 
 impl Default for HubConfig {
@@ -229,6 +251,10 @@ impl Default for HubConfig {
             tls_key_path: None,
             ephemeral_tls: false,
             nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
+            bulk_cap_mbps: None,
+            max_concurrent_kdf: default_max_concurrent_kdf(),
         }
     }
 }
@@ -297,6 +323,25 @@ impl HubConfig {
             return Err(HubError::Config(
                 "both tls_cert_path and tls_key_path must be specified together for persistent TLS"
                     .to_string(),
+            ));
+        }
+        if let Some(secs) = self.idle_session_timeout_secs
+            && secs == 0
+        {
+            return Err(HubError::Config(
+                "idle_session_timeout_secs must be at least 1 second when configured".to_string(),
+            ));
+        }
+        if let Some(mbps) = self.bulk_cap_mbps
+            && (!mbps.is_finite() || mbps <= 0.0)
+        {
+            return Err(HubError::Config(
+                "bulk_cap_mbps must be a positive finite number when configured".to_string(),
+            ));
+        }
+        if self.max_concurrent_kdf == 0 {
+            return Err(HubError::Config(
+                "max_concurrent_kdf must be at least 1".to_string(),
             ));
         }
         Ok(())
@@ -377,6 +422,18 @@ impl HubConfig {
             if let Some(v) = f.nickname_policy {
                 cfg.nickname_policy = v;
             }
+            if let Some(v) = f.idle_session_timeout_secs {
+                cfg.idle_session_timeout_secs = Some(v);
+            }
+            if let Some(v) = f.evict_idle_under_pressure {
+                cfg.evict_idle_under_pressure = v;
+            }
+            if let Some(v) = f.bulk_cap_mbps {
+                cfg.bulk_cap_mbps = Some(v);
+            }
+            if let Some(v) = f.max_concurrent_kdf {
+                cfg.max_concurrent_kdf = v;
+            }
         }
 
         if let Some(v) = overrides.bind_ip {
@@ -433,6 +490,18 @@ impl HubConfig {
         }
         if let Some(v) = overrides.nickname_policy {
             cfg.nickname_policy = v;
+        }
+        if let Some(v) = overrides.idle_session_timeout_secs {
+            cfg.idle_session_timeout_secs = Some(v);
+        }
+        if let Some(v) = overrides.evict_idle_under_pressure {
+            cfg.evict_idle_under_pressure = v;
+        }
+        if let Some(v) = overrides.bulk_cap_mbps {
+            cfg.bulk_cap_mbps = Some(v);
+        }
+        if let Some(v) = overrides.max_concurrent_kdf {
+            cfg.max_concurrent_kdf = v;
         }
 
         if local_open {

@@ -85,9 +85,13 @@ impl OrbinvexaClient {
             Some(ControlMsg::ServerCapabilities {
                 protocol_version,
                 nickname_policy,
+                idle_session_timeout_secs,
+                evict_idle_under_pressure,
             }) => ServerCapabilitiesInfo {
                 protocol_version,
                 nickname_policy,
+                idle_session_timeout_secs,
+                evict_idle_under_pressure,
             },
             Some(ControlMsg::Error { code, msg }) => {
                 self.transport.close();
