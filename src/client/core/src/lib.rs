@@ -1,7 +1,8 @@
-//! `orbinvexa-client-core` — Reusable Hexagonal client engine for ORBINVEXA CLI, Node, Web, and GUI.
+//! `orbinvexa-client-core` — Reusable Hexagonal client engine for ORBINVEXA CLI, Daemon, Node, Web, and GUI.
 //!
 //! Architecture:
 //! - [`config`]: Unified `orbin.yaml` / `.orbin` loader + `orbx_` key & CLI/Env precedence resolver
+//! - [`daemon`]: Persistent single-QUIC background multiplexer + authenticated `127.0.0.1` TCP IPC
 //! - [`domain`]: `HubEndpointConfig`, `TlsPinMode`, `ServerCapabilitiesInfo`, `ChannelHandle`, `ExecResult`, `TransferReport`
 //! - [`ports`]: `TransportPort`, `RelayStream`, `IncomingRelayStream`
 //! - [`adapters`]: `HubRelayTransport` (`quinn` QUIC TLS 1.3 + fingerprint pinning), wire framing
@@ -12,6 +13,7 @@
 pub mod adapters;
 pub mod client;
 pub mod config;
+pub mod daemon;
 pub mod domain;
 pub mod error;
 pub mod ports;

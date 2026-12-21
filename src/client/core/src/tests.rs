@@ -1,20 +1,26 @@
 use proto::{
-    ControlMsg, E2eMsg, ErrorCode, InviteKey, NicknamePolicy, PROTOCOL_VERSION, PeerId, PeerRole,
-    PinKind, StreamType,
+    ControlMsg, E2eMsg, ErrorCode, FsEntry, InviteKey, NicknamePolicy, PROTOCOL_VERSION, PeerId,
+    PeerRole, PinKind, ShellType, StreamType,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
+use zeroize::Zeroizing;
 
 use crate::client::{OrbinvexaClient, select_latest_active_peer};
 use crate::config::{
     ClientCliOverrides, ClientConfigSection, ClientFileConfig, resolve_client_settings,
 };
-use crate::domain::TlsPinMode;
+use crate::daemon::{
+    DaemonChannelMode, DaemonStartConfig, DaemonStateFile, IpcCommand, IpcResponse,
+    bind_loopback_listener, probe_or_clean_state, read_state_file, send_ipc_request,
+    start_daemon_with_transport, write_state_file,
+};
+use crate::domain::{DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode};
 use crate::error::{ClientError, classify_stream_io_error};
 use crate::ports::{BoxFuture, IncomingRelayStream, RelayStream, TransportPort};
 use crate::session::E2eStreamSession;
@@ -107,6 +113,437 @@ impl TransportPort for MockTransport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Peer In-Memory Blind Relay Hub (Hexagonal TransportPort Test Harness)
+// ---------------------------------------------------------------------------
+
+const TEST_HUB_CERT_SHA256: &str =
+    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+struct HubPeerSlot {
+    role: Option<PeerRole>,
+    channel_id: Option<String>,
+    nickname: Option<String>,
+    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    relay_tx: mpsc::UnboundedSender<IncomingRelayStream>,
+}
+
+struct HubChannelSlot {
+    password: Option<String>,
+    max_peers: u16,
+    peers: Vec<PeerId>,
+}
+
+struct InMemoryBlindHub {
+    nickname_policy: NicknamePolicy,
+    next_peer_id: AtomicU32,
+    next_chan_id: AtomicU32,
+    host_connections: AtomicUsize,
+    saw_plaintext_nickname: AtomicBool,
+    peers: StdMutex<HashMap<PeerId, HubPeerSlot>>,
+    channels: StdMutex<HashMap<String, HubChannelSlot>>,
+}
+
+impl InMemoryBlindHub {
+    fn new(nickname_policy: NicknamePolicy) -> Arc<Self> {
+        Arc::new(Self {
+            nickname_policy,
+            next_peer_id: AtomicU32::new(1),
+            next_chan_id: AtomicU32::new(1),
+            host_connections: AtomicUsize::new(0),
+            saw_plaintext_nickname: AtomicBool::new(false),
+            peers: StdMutex::new(HashMap::new()),
+            channels: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    fn connect_peer(self: &Arc<Self>, count_as_host: bool) -> Arc<InMemoryPeerTransport> {
+        if count_as_host {
+            self.host_connections.fetch_add(1, Ordering::SeqCst);
+        }
+        let peer_id = PeerId::new(self.next_peer_id.fetch_add(1, Ordering::SeqCst));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+
+        // Proactive ServerCapabilities pushed before client sends anything!
+        let _ = ctrl_tx.send(ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: self.nickname_policy,
+        });
+
+        self.peers.lock().expect("peers lock").insert(
+            peer_id,
+            HubPeerSlot {
+                role: None,
+                channel_id: None,
+                nickname: None,
+                ctrl_tx,
+                relay_tx,
+            },
+        );
+
+        Arc::new(InMemoryPeerTransport {
+            hub: Arc::clone(self),
+            peer_id,
+            ctrl_rx: Mutex::new(ctrl_rx),
+            relay_rx: Mutex::new(relay_rx),
+        })
+    }
+}
+
+struct InMemoryPeerTransport {
+    hub: Arc<InMemoryBlindHub>,
+    peer_id: PeerId,
+    ctrl_rx: Mutex<mpsc::UnboundedReceiver<ControlMsg>>,
+    relay_rx: Mutex<mpsc::UnboundedReceiver<IncomingRelayStream>>,
+}
+
+impl TransportPort for InMemoryPeerTransport {
+    fn send_control(&self, msg: ControlMsg) -> BoxFuture<'_, Result<(), ClientError>> {
+        Box::pin(async move {
+            let reply_tx = self
+                .hub
+                .peers
+                .lock()
+                .expect("peers lock")
+                .get(&self.peer_id)
+                .map(|p| p.ctrl_tx.clone())
+                .ok_or_else(|| ClientError::PeerDisconnected("closed".to_string()))?;
+
+            match msg {
+                ControlMsg::AuthRequest { .. } => {
+                    let _ = reply_tx.send(ControlMsg::AuthResponse {
+                        authenticated: true,
+                        peer_id: Some(self.peer_id.as_u32()),
+                        reason: None,
+                    });
+                }
+                ControlMsg::CreateChannel {
+                    password,
+                    max_peers,
+                    chunk_size,
+                } => {
+                    let ch_id = format!(
+                        "ch_test_{:02}",
+                        self.hub.next_chan_id.fetch_add(1, Ordering::SeqCst)
+                    );
+                    self.hub.channels.lock().expect("ch lock").insert(
+                        ch_id.clone(),
+                        HubChannelSlot {
+                            password,
+                            max_peers,
+                            peers: vec![self.peer_id],
+                        },
+                    );
+                    if let Some(slot) = self
+                        .hub
+                        .peers
+                        .lock()
+                        .expect("peers lock")
+                        .get_mut(&self.peer_id)
+                    {
+                        slot.role = Some(PeerRole::Host);
+                        slot.channel_id = Some(ch_id.clone());
+                    }
+                    let _ = reply_tx.send(ControlMsg::ChannelCreated {
+                        channel_id: ch_id,
+                        peer_id: self.peer_id.as_u32(),
+                        max_peers,
+                        chunk_size,
+                    });
+                }
+                ControlMsg::JoinChannel {
+                    channel_id,
+                    password,
+                    role,
+                    nickname,
+                } => {
+                    if nickname.is_some() {
+                        self.hub
+                            .saw_plaintext_nickname
+                            .store(true, Ordering::SeqCst);
+                    }
+                    let effective_nick = if self.hub.nickname_policy == NicknamePolicy::HubVisible {
+                        nickname
+                    } else {
+                        None
+                    };
+
+                    let existing_peers: Vec<PeerId> = {
+                        let mut ch_map = self.hub.channels.lock().expect("ch lock");
+                        let Some(ch) = ch_map.get_mut(&channel_id) else {
+                            let _ = reply_tx.send(ControlMsg::Error {
+                                code: ErrorCode::ChannelNotFound,
+                                msg: "channel not found".to_string(),
+                            });
+                            return Ok(());
+                        };
+                        if ch.password != password {
+                            let _ = reply_tx.send(ControlMsg::Error {
+                                code: ErrorCode::InvalidPassword,
+                                msg: "bad password".to_string(),
+                            });
+                            return Ok(());
+                        }
+                        if ch.peers.len() >= ch.max_peers as usize {
+                            let _ = reply_tx.send(ControlMsg::Error {
+                                code: ErrorCode::ChannelFull,
+                                msg: "full".to_string(),
+                            });
+                            return Ok(());
+                        }
+                        let mut prev = ch.peers.clone();
+                        prev.sort_by_key(|p| p.as_u32());
+                        ch.peers.push(self.peer_id);
+                        prev
+                    };
+
+                    if let Some(slot) = self
+                        .hub
+                        .peers
+                        .lock()
+                        .expect("peers lock")
+                        .get_mut(&self.peer_id)
+                    {
+                        slot.role = Some(role);
+                        slot.channel_id = Some(channel_id.clone());
+                        slot.nickname = effective_nick.clone();
+                    }
+
+                    let newcomer_event = ControlMsg::PeerJoined {
+                        channel_id: channel_id.clone(),
+                        peer_id: self.peer_id.as_u32(),
+                        role,
+                        nickname: effective_nick,
+                    };
+
+                    let peer_guard = self.hub.peers.lock().expect("peers lock");
+                    for other_id in existing_peers {
+                        if let Some(other) = peer_guard.get(&other_id) {
+                            let _ = other.ctrl_tx.send(newcomer_event.clone());
+                            let _ = reply_tx.send(ControlMsg::PeerJoined {
+                                channel_id: channel_id.clone(),
+                                peer_id: other_id.as_u32(),
+                                role: other.role.unwrap_or(PeerRole::Host),
+                                nickname: other.nickname.clone(),
+                            });
+                        }
+                    }
+                    drop(peer_guard);
+                    let _ = reply_tx.send(newcomer_event);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    fn recv_control(&self) -> BoxFuture<'_, Result<Option<ControlMsg>, ClientError>> {
+        Box::pin(async move { Ok(self.ctrl_rx.lock().await.recv().await) })
+    }
+
+    fn open_relay_stream(
+        &self,
+        target: PeerId,
+        stream_type: StreamType,
+    ) -> BoxFuture<'_, Result<RelayStream, ClientError>> {
+        Box::pin(async move {
+            let target_relay_tx = {
+                let peer_guard = self.hub.peers.lock().expect("peers lock");
+                let my_ch = peer_guard
+                    .get(&self.peer_id)
+                    .and_then(|p| p.channel_id.clone());
+                peer_guard
+                    .get(&target)
+                    .filter(|p| p.channel_id == my_ch && my_ch.is_some())
+                    .map(|p| p.relay_tx.clone())
+                    .ok_or_else(|| ClientError::PeerDisconnected("target unavailable".to_string()))?
+            };
+
+            let (caller_stream, callee_stream) = duplex_pair();
+            target_relay_tx
+                .send(IncomingRelayStream {
+                    source_peer_id: self.peer_id,
+                    stream_type,
+                    stream: callee_stream,
+                })
+                .map_err(|_| ClientError::PeerDisconnected("target closed".to_string()))?;
+            Ok(caller_stream)
+        })
+    }
+
+    fn accept_relay_stream(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>> {
+        Box::pin(async move { Ok(self.relay_rx.lock().await.recv().await) })
+    }
+
+    fn peer_cert_sha256_hex(&self) -> Option<String> {
+        Some(TEST_HUB_CERT_SHA256.to_string())
+    }
+
+    fn close(&self) {
+        let removed_opt = self
+            .hub
+            .peers
+            .lock()
+            .expect("peers lock")
+            .remove(&self.peer_id);
+        if let Some(removed) = removed_opt
+            && let Some(ch_id) = removed.channel_id
+        {
+            let mut remaining = Vec::new();
+            if let Some(ch) = self.hub.channels.lock().expect("ch lock").get_mut(&ch_id) {
+                ch.peers.retain(|p| *p != self.peer_id);
+                remaining = ch.peers.clone();
+            }
+            let peer_guard = self.hub.peers.lock().expect("peers lock");
+            for other_id in remaining {
+                if let Some(other) = peer_guard.get(&other_id) {
+                    let _ = other.ctrl_tx.send(ControlMsg::PeerDisconnected {
+                        peer_id: self.peer_id.as_u32(),
+                        reason: "closed".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Spawns an in-process Node responder matching `orbinvexa-node`'s E2E Double Ratchet protocol.
+fn spawn_simulated_node(
+    hub: Arc<InMemoryBlindHub>,
+    invite_raw: &str,
+    node_name: &str,
+    sandbox_dir: std::path::PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    let decoded = InviteKey::decode(invite_raw).expect("valid orbx invite key");
+    assert_eq!(decoded.pin, TEST_HUB_CERT_SHA256);
+
+    let transport = hub.connect_peer(false);
+    let name_owned = node_name.to_string();
+
+    tokio::spawn(async move {
+        let mut client = OrbinvexaClient::with_transport(Arc::clone(&transport) as _);
+        client.set_local_nickname(Some(name_owned.clone()));
+        client.negotiate_capabilities(true).await.expect("caps");
+        client
+            .join_channel(
+                decoded.channel_id.clone(),
+                decoded.channel_password.clone(),
+                PeerRole::Node,
+            )
+            .await
+            .expect("node join");
+
+        while let Ok(Some(incoming)) = transport.accept_relay_stream().await {
+            let nick = name_owned.clone();
+            let root = sandbox_dir.clone();
+            tokio::spawn(async move {
+                let mut session = E2eStreamSession::accept_responder(
+                    incoming.source_peer_id,
+                    incoming.stream_type,
+                    incoming.stream,
+                )
+                .await
+                .expect("node responder handshake");
+
+                match incoming.stream_type {
+                    StreamType::Command => {
+                        while let Ok(Some(msg)) = session.recv_msg().await {
+                            let reply = match msg {
+                                E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
+                                    nickname: nick.clone(),
+                                },
+                                E2eMsg::ExecRequest { id, command, .. } => E2eMsg::ExecResponse {
+                                    id,
+                                    stdout: format!("EXEC[{nick}]:{command}"),
+                                    stderr: String::new(),
+                                    exit_code: 0,
+                                    duration_ms: 1,
+                                },
+                                E2eMsg::FsListRequest { id, path } => {
+                                    let mut entries = Vec::new();
+                                    if let Ok(rd) = std::fs::read_dir(&path) {
+                                        for e in rd.flatten() {
+                                            let meta = e.metadata().ok();
+                                            entries.push(FsEntry {
+                                                name: e.file_name().to_string_lossy().into_owned(),
+                                                is_dir: meta
+                                                    .as_ref()
+                                                    .map(|m| m.is_dir())
+                                                    .unwrap_or(false),
+                                                size: meta.map(|m| m.len()).unwrap_or(0),
+                                                readonly: false,
+                                            });
+                                        }
+                                    }
+                                    E2eMsg::FsListResponse { id, entries }
+                                }
+                                E2eMsg::FsReadRequest {
+                                    id,
+                                    path,
+                                    offset,
+                                    max_bytes,
+                                } => {
+                                    let bytes = std::fs::read(&path).unwrap_or_default();
+                                    let start = (offset as usize).min(bytes.len());
+                                    let end = (start + max_bytes as usize).min(bytes.len());
+                                    E2eMsg::FsReadResponse {
+                                        id,
+                                        data: bytes[start..end].to_vec(),
+                                        eof: end >= bytes.len(),
+                                    }
+                                }
+                                E2eMsg::FsWriteRequest {
+                                    id,
+                                    path,
+                                    data,
+                                    append,
+                                } => {
+                                    let _ = &root;
+                                    if append {
+                                        use std::io::Write;
+                                        let mut f = std::fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open(&path)
+                                            .expect("append");
+                                        f.write_all(&data).expect("write");
+                                    } else {
+                                        std::fs::write(&path, &data).expect("write");
+                                    }
+                                    E2eMsg::FsWriteResponse {
+                                        id,
+                                        bytes_written: data.len() as u64,
+                                    }
+                                }
+                                _ => E2eMsg::Error {
+                                    id: None,
+                                    code: ErrorCode::InvalidMessage,
+                                    msg: "unsupported".to_string(),
+                                },
+                            };
+                            if session.send_msg(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    StreamType::FileTransfer => {
+                        let _ = handle_incoming_transfer(&mut session, 256 * 1024).await;
+                    }
+                    _ => {}
+                }
+                session.shutdown().await;
+            });
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Existing Core Tests
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn ratchet_stream_session_e2e_roundtrip() {
     let (host_stream, node_stream) = duplex_pair();
@@ -148,15 +585,12 @@ async fn push_and_pull_support_256kb_chunks_resume_and_blake3() {
     let remote_file = dir.join("remote_target.bin");
     let pulled_file = dir.join("pulled_back.bin");
 
-    // 600 KiB deterministic payload (> 2 x 256 KiB chunks)
     let payload: Vec<u8> = (0..(600 * 1024usize)).map(|i| ((i * 31) % 251) as u8).collect();
     fs::write(&src_file, &payload).expect("write src");
 
-    // Pre-seed remote_file with the first 200 KiB to exercise resume on PUSH!
     let partial_len = 200 * 1024usize;
     fs::write(&remote_file, &payload[..partial_len]).expect("write partial remote");
 
-    // 1. Resumed PUSH (Host -> Node)
     let (host_stream, node_stream) = duplex_pair();
     let node_push = tokio::spawn(async move {
         let mut node = E2eStreamSession::accept_responder(
@@ -201,7 +635,6 @@ async fn push_and_pull_support_256kb_chunks_resume_and_blake3() {
     let (_, remote_hash) = hash_local_file(&remote_file).expect("hash remote");
     assert_eq!(src_hash, remote_hash);
 
-    // 2. Resumed PULL (Node -> Host): pre-seed pulled_file with first 128 KiB
     let pull_partial = 128 * 1024usize;
     fs::write(&pulled_file, &payload[..pull_partial]).expect("write partial pull");
 
@@ -294,7 +727,6 @@ fn stream_disconnect_errors_map_to_peer_disconnected() {
         ErrorCode::PeerDisconnected
     );
 
-    // Cross-channel denial (error 3) must NOT be misclassified as PeerDisconnected
     let cross_channel = std::io::Error::new(
         std::io::ErrorKind::Other,
         "stream reset by peer: error 3",
@@ -341,7 +773,6 @@ node:
     .encode()
     .expect("encode");
 
-    // 1. InviteKey overrides YAML; explicit CLI flags override InviteKey
     let resolved = resolve_client_settings(
         Some(file_cfg.clone()),
         ClientCliOverrides {
@@ -353,12 +784,12 @@ node:
     )
     .expect("resolve");
 
-    assert_eq!(resolved.hub.to_string(), "127.0.0.1:7777"); // CLI beats InviteKey & YAML
+    assert_eq!(resolved.hub.to_string(), "127.0.0.1:7777");
     assert_eq!(
         resolved.tls_pin,
         TlsPinMode::Sha256Fingerprint(pin_key.to_string())
-    ); // InviteKey beats YAML
-    assert_eq!(resolved.channel.as_deref(), Some("ch_invite")); // InviteKey beats YAML
+    );
+    assert_eq!(resolved.channel.as_deref(), Some("ch_invite"));
     assert_eq!(
         resolved.password.as_ref().map(|p| p.as_str()),
         Some("invite_pw")
@@ -367,11 +798,10 @@ node:
         resolved.hub_password.as_ref().map(|p| p.as_str()),
         Some("invite_hub_pw")
     );
-    assert_eq!(resolved.name.as_deref(), Some("cli-worker")); // CLI beats YAML node.name
-    assert!(resolved.strict_blind); // inherited from YAML
-    assert_eq!(resolved.chunk_size, 131_072); // inherited from YAML node.chunk_size
+    assert_eq!(resolved.name.as_deref(), Some("cli-worker"));
+    assert!(resolved.strict_blind);
+    assert_eq!(resolved.chunk_size, 131_072);
 
-    // 2. Invalid invite key is rejected cleanly
     let bad = resolve_client_settings(
         Some(file_cfg),
         ClientCliOverrides {
@@ -386,7 +816,6 @@ node:
 
 #[tokio::test]
 async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses_e2e_profile() {
-    // Part A: --strict-blind against HubVisible -> immediate PolicyViolation, 0 frames sent!
     let mock_vis = MockTransport::new(vec![ControlMsg::ServerCapabilities {
         protocol_version: PROTOCOL_VERSION,
         nickname_policy: NicknamePolicy::HubVisible,
@@ -402,8 +831,6 @@ async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses
     assert!(mock_vis.closed.load(Ordering::SeqCst));
     assert!(mock_vis.sent_messages().await.is_empty());
 
-    // Part B: Under `blind`, join_channel NEVER sends local_nickname to Hub,
-    // and Host discovers Node by nickname strictly over Double Ratchet E2E PeerProfile!
     let mock_blind = MockTransport::new(vec![
         ControlMsg::ServerCapabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -449,7 +876,6 @@ async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses
         .await
         .expect("join blind");
 
-    // Verify wire JoinChannel sent to Hub had nickname == None (0 leakage!)
     let sent = mock_blind.sent_messages().await;
     assert_eq!(sent.len(), 1);
     match &sent[0] {
@@ -457,11 +883,408 @@ async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses
         other => panic!("expected JoinChannel, got {other:?}"),
     }
 
-    // Resolve Node by encrypted E2E nickname
     let found = host
         .resolve_node_by_name("secret-gpu-box", Duration::from_secs(2))
         .await
         .expect("resolved by E2E nickname");
     assert_eq!(found, PeerId::new(2));
     node_responder.await.expect("node responder");
+}
+
+// ---------------------------------------------------------------------------
+// FAZ 9 (v0.2.0) — Daemon Lifecycle, 15x Burst, IPC Auth & Stale State Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down() {
+    let dir = temp_test_dir("daemon_lifecycle");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    // 1. Bring up daemon (`up --create-channel`) over a single persistent transport
+    let daemon_transport = hub.connect_peer(true);
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], 4433)),
+        "localhost",
+        TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        Some("master-tok".to_string()),
+    )
+    .with_strict_blind(true);
+
+    let daemon = start_daemon_with_transport(
+        daemon_transport,
+        DaemonStartConfig {
+            endpoint,
+            channel_mode: DaemonChannelMode::Create {
+                password: Some(Zeroizing::new("chan-pw-77".to_string())),
+                max_peers: 8,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let initial_report = daemon.status_report().await;
+    assert_eq!(initial_report.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let invite_key = initial_report
+        .invite_key
+        .clone()
+        .expect("invite_key=orbx_... generated");
+    assert!(invite_key.starts_with("orbx_"));
+
+    let daemon_task = tokio::spawn(async move {
+        daemon.serve().await.expect("daemon serve");
+    });
+
+    // Verify `daemon.json` exists with strictly 127.0.0.1 loopback address and redacted Debug
+    let state = read_state_file(&state_path).expect("read daemon.json");
+    assert_eq!(state.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert!(!format!("{state:?}").contains(&state.ipc_token));
+
+    // 2. Node joins using ONLY the `orbx_...` invite key + `--name "worker-01"`
+    let node_task = spawn_simulated_node(Arc::clone(&hub), &invite_key, "worker-01", dir.clone());
+
+    // 3. `exec` targeting `--node "worker-01"` (triggers/awaits E2E PeerProfile discovery; 0 Hub leakage!)
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("worker-01".to_string()),
+            wait_secs: 5,
+            shell: ShellType::PowerShell,
+            command: "whoami".to_string(),
+        },
+    )
+    .await
+    .expect("ipc exec")
+    {
+        IpcResponse::Exec(res) => {
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "EXEC[worker-01]:whoami");
+        }
+        other => panic!("expected Exec response, got {other:?}"),
+    }
+
+    // Verify Hub NEVER saw plaintext nickname in `blind` mode!
+    assert!(!hub.saw_plaintext_nickname.load(Ordering::SeqCst));
+
+    // 4. `status` shows connected Node with E2E-cached nickname `"worker-01"`
+    match send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Status)
+        .await
+        .expect("ipc status")
+    {
+        IpcResponse::Status(st) => {
+            assert_eq!(st.nickname_policy, NicknamePolicy::Blind);
+            assert_eq!(st.nodes.len(), 1);
+            assert_eq!(st.nodes[0].nickname.as_deref(), Some("worker-01"));
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // 5. Zero-flag `write`, `read`, `ls`, `push`, `pull` over local IPC
+    let remote_txt = dir.join("merhaba.txt");
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::FsWrite {
+            peer: None,
+            node: None,
+            wait_secs: 5,
+            path: remote_txt.to_string_lossy().into_owned(),
+            data: "ğüşıöçĞÜŞİÖÇ".as_bytes().to_vec(),
+            append: false,
+        },
+    )
+    .await
+    .expect("ipc write")
+    {
+        IpcResponse::FsWrite { bytes_written } => assert!(bytes_written > 0),
+        other => panic!("expected FsWrite, got {other:?}"),
+    }
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::FsRead {
+            peer: None,
+            node: None,
+            wait_secs: 5,
+            path: remote_txt.to_string_lossy().into_owned(),
+            offset: 0,
+            max_bytes: 4096,
+        },
+    )
+    .await
+    .expect("ipc read")
+    {
+        IpcResponse::FsRead { data, eof } => {
+            assert!(eof);
+            assert_eq!(String::from_utf8(data).expect("utf8"), "ğüşıöçĞÜŞİÖÇ");
+        }
+        other => panic!("expected FsRead, got {other:?}"),
+    }
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::FsList {
+            peer: None,
+            node: None,
+            wait_secs: 5,
+            path: dir.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .expect("ipc ls")
+    {
+        IpcResponse::FsList(entries) => {
+            assert!(entries.iter().any(|e| e.name == "merhaba.txt"));
+        }
+        other => panic!("expected FsList, got {other:?}"),
+    }
+
+    let push_src = dir.join("push_src.bin");
+    let push_dst = dir.join("push_dst.bin");
+    let pull_dst = dir.join("pull_dst.bin");
+    let blob: Vec<u8> = (0..(300 * 1024usize)).map(|i| (i % 251) as u8).collect();
+    fs::write(&push_src, &blob).expect("write push_src");
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Push {
+            peer: None,
+            node: None,
+            wait_secs: 5,
+            local_path: push_src.clone(),
+            remote_path: push_dst.to_string_lossy().into_owned(),
+            chunk_size: Some(65_536),
+        },
+    )
+    .await
+    .expect("ipc push")
+    {
+        IpcResponse::Transfer(rep) => {
+            assert!(rep.verified);
+            assert_eq!(rep.total_bytes, blob.len() as u64);
+        }
+        other => panic!("expected Push Transfer, got {other:?}"),
+    }
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Pull {
+            peer: None,
+            node: None,
+            wait_secs: 5,
+            remote_path: push_dst.to_string_lossy().into_owned(),
+            local_path: pull_dst.clone(),
+        },
+    )
+    .await
+    .expect("ipc pull")
+    {
+        IpcResponse::Transfer(rep) => {
+            assert!(rep.verified);
+            assert_eq!(fs::read(&pull_dst).expect("read pulled"), blob);
+        }
+        other => panic!("expected Pull Transfer, got {other:?}"),
+    }
+
+    // Only ONE persistent Host connection was ever opened to the Hub!
+    assert_eq!(hub.host_connections.load(Ordering::SeqCst), 1);
+
+    // 6. `down` gracefully shuts down daemon and deletes `daemon.json`
+    match send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown)
+        .await
+        .expect("ipc shutdown")
+    {
+        IpcResponse::ShutdownAck => {}
+        other => panic!("expected ShutdownAck, got {other:?}"),
+    }
+
+    daemon_task.await.expect("daemon exited cleanly");
+    assert!(!state_path.exists(), "daemon.json must be deleted on down");
+
+    node_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn daemon_parallel_15x_agent_burst_and_ipc_token_security() {
+    let dir = temp_test_dir("daemon_burst_sec");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    let daemon_transport = hub.connect_peer(true);
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], 4433)),
+        "localhost",
+        TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        None,
+    );
+
+    let daemon = start_daemon_with_transport(
+        daemon_transport,
+        DaemonStartConfig {
+            endpoint,
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 8,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let invite = daemon
+        .status_report()
+        .await
+        .invite_key
+        .expect("invite key");
+    let daemon_task = tokio::spawn(async move {
+        daemon.serve().await.expect("serve");
+    });
+
+    let node_task = spawn_simulated_node(Arc::clone(&hub), &invite, "burst-node", dir.clone());
+    let state = read_state_file(&state_path).expect("read state");
+
+    // 1. IPC Security Test: wrong token and empty token MUST be rejected immediately with AuthFailed!
+    for bad_tok in [
+        "",
+        "short",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        match send_ipc_request(state.addr, bad_tok, IpcCommand::Status)
+            .await
+            .expect("ipc response")
+        {
+            IpcResponse::Error { code, .. } => assert_eq!(code, ErrorCode::AuthFailed),
+            other => panic!("expected AuthFailed for bad IPC token, got {other:?}"),
+        }
+    }
+
+    // 2. 15x Concurrent Agent Burst Test over single persistent connection!
+    let mut handles = Vec::with_capacity(15);
+    for idx in 0..15usize {
+        let addr = state.addr;
+        let tok = state.ipc_token.clone();
+        handles.push(tokio::spawn(async move {
+            let cmd_text = format!("agent_job_{idx:02}");
+            let resp = send_ipc_request(
+                addr,
+                &tok,
+                IpcCommand::Exec {
+                    peer: None,
+                    node: Some("burst-node".to_string()),
+                    wait_secs: 5,
+                    shell: ShellType::Bash,
+                    command: cmd_text.clone(),
+                },
+            )
+            .await
+            .expect("burst ipc request");
+
+            match resp {
+                IpcResponse::Exec(res) => {
+                    assert_eq!(res.exit_code, 0);
+                    assert_eq!(res.stdout, format!("EXEC[burst-node]:{cmd_text}"));
+                }
+                other => panic!("burst task {idx} failed: {other:?}"),
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("burst task join");
+    }
+
+    // Still strictly 1 Host connection to Hub across all 15 concurrent requests (0 rate-limit inflation!)
+    assert_eq!(hub.host_connections.load(Ordering::SeqCst), 1);
+
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    daemon_task.await.expect("daemon shutdown");
+    node_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stale_daemon_json_auto_recovery_and_stateless_fallback() {
+    let dir = temp_test_dir("stale_recovery");
+    let state_path = dir.join("daemon.json");
+
+    // Bind and immediately drop a loopback socket so we get a guaranteed dead/closed local port.
+    let dead_addr = {
+        let (listener, addr) = bind_loopback_listener().await.expect("bind temp");
+        drop(listener);
+        addr
+    };
+
+    let stale = DaemonStateFile {
+        pid: 999_999,
+        addr: dead_addr,
+        ipc_token: "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+        hub: "127.0.0.1:4433".to_string(),
+        channel_id: "ch_dead".to_string(),
+        nickname_policy: NicknamePolicy::Blind,
+        started_at_ms: 1,
+    };
+    write_state_file(&state_path, &stale).expect("write stale daemon.json");
+    assert!(state_path.exists());
+
+    // `probe_or_clean_state` detects dead port, removes stale file, and returns None!
+    let probed = probe_or_clean_state(&state_path).await;
+    assert!(probed.is_none());
+    assert!(
+        !state_path.exists(),
+        "stale daemon.json must be auto-cleaned"
+    );
+
+    // Stateless OrbinvexaClient mode continues to work 100% independently when no daemon is active!
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+    let host_tr = hub.connect_peer(true);
+    let mut stateless_host = OrbinvexaClient::with_transport(host_tr);
+    stateless_host
+        .negotiate_capabilities(true)
+        .await
+        .expect("caps");
+    let created = stateless_host
+        .create_channel(None, 4, 65_536)
+        .await
+        .expect("stateless create");
+
+    let invite = InviteKey::new(
+        "127.0.0.1:4433",
+        PinKind::Sha256,
+        TEST_HUB_CERT_SHA256,
+        &created.channel_id,
+        None,
+        None,
+    )
+    .expect("inv")
+    .encode()
+    .expect("enc");
+    let node_task = spawn_simulated_node(Arc::clone(&hub), &invite, "stateless-node", dir.clone());
+
+    let node_id = stateless_host
+        .resolve_or_wait_peer(PeerRole::Node, Duration::from_secs(3))
+        .await
+        .expect("wait node");
+    let res = stateless_host
+        .exec(node_id, ShellType::Cmd, "ver".to_string())
+        .await
+        .expect("stateless exec");
+    assert_eq!(res.stdout, "EXEC[stateless-node]:ver");
+
+    stateless_host.close();
+    node_task.abort();
+    let _ = fs::remove_dir_all(&dir);
 }

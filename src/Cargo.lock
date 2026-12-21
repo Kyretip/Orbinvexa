@@ -725,17 +725,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "orbinvexa-client-core"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "crypto",
  "proto",
  "quinn",
+ "rand_core 0.6.4",
  "rustls",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
  "sha2",
  "subtle",

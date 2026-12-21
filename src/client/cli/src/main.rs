@@ -1,8 +1,12 @@
-//! `orbinvexa` — Thin, agent-first Host CLI backed by `orbinvexa-client-core`.
+//! `orbinvexa` — Thin, agent-first Host CLI & persistent background daemon backed by `orbinvexa-client-core`.
 
+mod daemon_cmd;
 mod output;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use orbinvexa_client_core::daemon::{
+    DAEMON_STATE_ENV, IpcCommand, probe_or_clean_state, resolve_state_file_path,
+};
 use orbinvexa_client_core::{
     ClientCliOverrides, ClientConfigSection, ClientError, ClientFileConfig,
     DEFAULT_TRANSFER_CHUNK_SIZE, OrbinvexaClient, ResolvedClientSettings, TlsPinMode,
@@ -15,6 +19,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use crate::daemon_cmd::{
+    UpParams, absolutize_local_path, execute_via_daemon, handle_down, handle_hidden_daemon_serve,
+    handle_status, handle_up, make_ipc_exec,
+};
 use crate::output::AgentJsonOutput;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -39,7 +47,7 @@ impl From<CliShell> for ShellType {
 #[derive(Debug, Parser)]
 #[command(
     name = "orbinvexa",
-    about = "ORBINVEXA E2E encrypted remote command and file execution CLI"
+    about = "ORBINVEXA E2E encrypted remote command, file execution CLI, and persistent local multiplexer daemon"
 )]
 struct Cli {
     /// Path to `orbin.yaml` or `.orbin` profile configuration file.
@@ -78,7 +86,7 @@ struct Cli {
     #[arg(long, global = true, env = "ORBINVEXA_HUB_PASSWORD")]
     hub_password: Option<String>,
 
-    /// Target Hub channel ID (for exec/ls/read/write/pull/push).
+    /// Target Hub channel ID (for up/exec/ls/read/write/pull/push).
     #[arg(long, global = true, env = "ORBINVEXA_CHANNEL")]
     channel: Option<String>,
 
@@ -102,6 +110,14 @@ struct Cli {
     #[arg(long, global = true)]
     wait_secs: Option<u64>,
 
+    /// Path to local daemon runtime state file (`daemon.json`).
+    #[arg(long, global = true, env = DAEMON_STATE_ENV)]
+    state_file: Option<PathBuf>,
+
+    /// Bypass active local background daemon and connect directly in stateless one-shot mode.
+    #[arg(long, global = true, default_value_t = false)]
+    no_daemon: bool,
+
     /// Emit fixed-schema single-line JSON output for agents and scripts.
     #[arg(long, global = true, default_value_t = false)]
     json: bool,
@@ -112,6 +128,52 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Start persistent background client daemon maintaining a single multiplexed QUIC Hub connection.
+    Up {
+        /// Allocate a brand-new channel on `orbinvexa-hub` instead of joining an existing channel.
+        #[arg(long, default_value_t = false)]
+        create_channel: bool,
+
+        /// Optional channel password when creating or joining a channel.
+        #[arg(long)]
+        channel_password: Option<String>,
+
+        /// Maximum peers allowed when `--create-channel` is used (default: 2).
+        #[arg(long, default_value_t = 2)]
+        max_peers: u16,
+
+        /// File transfer chunk size in bytes (default: 262144 = 256 KiB).
+        #[arg(long, default_value_t = DEFAULT_TRANSFER_CHUNK_SIZE as u32)]
+        chunk_size: u32,
+
+        /// Run the daemon in the foreground terminal instead of spawning a detached background process.
+        #[arg(long, default_value_t = false)]
+        foreground: bool,
+
+        /// Maximum seconds to wait for detached background daemon startup and Hub handshake.
+        #[arg(long, default_value_t = 15)]
+        startup_timeout_secs: u64,
+    },
+
+    /// Query active background daemon status, Hub/channel details, uptime, and connected Nodes.
+    Status,
+
+    /// Gracefully stop the active background daemon, close the QUIC connection, and remove `daemon.json`.
+    Down,
+
+    /// Internal hidden entrypoint for the detached background daemon process.
+    #[command(name = "__daemon-serve", hide = true)]
+    DaemonServe {
+        #[arg(long, default_value_t = false)]
+        create_channel: bool,
+
+        #[arg(long, default_value_t = 2)]
+        max_peers: u16,
+
+        #[arg(long, default_value_t = DEFAULT_TRANSFER_CHUNK_SIZE as u32)]
+        chunk_size: u32,
+    },
+
     /// Allocate a new blind-relay channel on `orbinvexa-hub` and output a ready-to-use `invite_key=orbx_...`.
     CreateChannel {
         /// Optional password hashed via Argon2id on the Hub.
@@ -208,6 +270,28 @@ async fn main() -> ExitCode {
     let json_mode = cli.json;
     let started = Instant::now();
 
+    // Hidden detached daemon worker handles its own lifecycle silently.
+    if let Commands::DaemonServe {
+        create_channel,
+        max_peers,
+        chunk_size,
+    } = cli.command
+    {
+        let resolved = load_and_resolve_settings(&cli);
+        return match handle_hidden_daemon_serve(
+            resolved,
+            create_channel,
+            max_peers,
+            chunk_size,
+            cli.state_file,
+        )
+        .await
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
     match run_cli(cli).await {
         Ok(result) => {
             if json_mode {
@@ -246,44 +330,210 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
-    let started = Instant::now();
-
-    let file_cfg = match &cli.config {
-        Some(path) => Some(ClientFileConfig::load_from_path(
+fn load_optional_file_config(cli: &Cli) -> Result<Option<ClientFileConfig>, ClientError> {
+    match &cli.config {
+        Some(path) => Ok(Some(ClientFileConfig::load_from_path(
             path,
             ClientConfigSection::Host,
-        )?),
+        )?)),
         None => match ClientFileConfig::discover_default_path() {
-            Some(path) => Some(ClientFileConfig::load_from_path(
+            Some(path) => Ok(Some(ClientFileConfig::load_from_path(
                 &path,
                 ClientConfigSection::Host,
-            )?),
-            None => None,
+            )?)),
+            None => Ok(None),
         },
-    };
+    }
+}
 
-    let resolved = resolve_client_settings(
+fn load_and_resolve_settings(cli: &Cli) -> Result<ResolvedClientSettings, ClientError> {
+    let file_cfg = load_optional_file_config(cli)?;
+    resolve_client_settings(
         file_cfg,
         ClientCliOverrides {
             hub: cli.hub,
-            server_name: cli.server_name,
-            pin_sha256: cli.pin_sha256,
-            pin_blake3: cli.pin_blake3,
+            server_name: cli.server_name.clone(),
+            pin_sha256: cli.pin_sha256.clone(),
+            pin_blake3: cli.pin_blake3.clone(),
             insecure: cli.insecure,
-            token: cli.token,
-            hub_password: cli.hub_password,
-            channel: cli.channel,
-            password: cli.password,
-            key: cli.key,
+            token: cli.token.clone(),
+            hub_password: cli.hub_password.clone(),
+            channel: cli.channel.clone(),
+            password: cli.password.clone(),
+            key: cli.key.clone(),
             name: None,
-            node: cli.node,
+            node: cli.node.clone(),
             strict_blind: cli.strict_blind,
             chunk_size: None,
             wait_secs: cli.wait_secs,
         },
-    )?;
+    )
+}
 
+async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
+    let started = Instant::now();
+
+    // 1. Daemon lifecycle management commands (`up`, `status`, `down`)
+    match &cli.command {
+        Commands::Up {
+            create_channel,
+            channel_password,
+            max_peers,
+            chunk_size,
+            foreground,
+            startup_timeout_secs,
+        } => {
+            let resolved = load_and_resolve_settings(&cli)?;
+            return handle_up(
+                resolved,
+                UpParams {
+                    create_channel: *create_channel,
+                    channel_password: channel_password.clone(),
+                    max_peers: *max_peers,
+                    chunk_size: *chunk_size,
+                    foreground: *foreground,
+                    startup_timeout_secs: *startup_timeout_secs,
+                    json_mode: cli.json,
+                    config_path: cli.config.clone(),
+                    state_file: cli.state_file.clone(),
+                },
+                started,
+            )
+            .await;
+        }
+        Commands::Status => {
+            return handle_status(cli.state_file.as_deref(), started).await;
+        }
+        Commands::Down => {
+            return handle_down(cli.state_file.as_deref(), started).await;
+        }
+        Commands::DaemonServe { .. } => unreachable!("handled in main"),
+        _ => {}
+    }
+
+    // 2. Transparent Automatic Daemon Routing (when `--no-daemon` is NOT set and a live daemon exists)
+    if !cli.no_daemon && !matches!(cli.command, Commands::CreateChannel { .. }) {
+        let state_path = resolve_state_file_path(cli.state_file.as_deref());
+        if let Some(active_state) = probe_or_clean_state(&state_path).await {
+            let file_cfg = load_optional_file_config(&cli)?;
+            let target_node = cli
+                .node
+                .clone()
+                .or_else(|| file_cfg.as_ref().and_then(|f| f.node.clone()))
+                .filter(|s| !s.trim().is_empty());
+            let wait_secs = cli
+                .wait_secs
+                .or_else(|| file_cfg.as_ref().and_then(|f| f.wait_secs))
+                .unwrap_or(10);
+
+            return match cli.command {
+                Commands::Exec { shell, command } => {
+                    let ipc_cmd =
+                        make_ipc_exec(cli.peer, target_node, wait_secs, shell.into(), command);
+                    execute_via_daemon(&active_state, ipc_cmd, started).await
+                }
+                Commands::Ls { path } => {
+                    let ipc_cmd = IpcCommand::FsList {
+                        peer: cli.peer,
+                        node: target_node,
+                        wait_secs,
+                        path,
+                    };
+                    execute_via_daemon(&active_state, ipc_cmd, started).await
+                }
+                Commands::Read {
+                    path,
+                    offset,
+                    max_bytes,
+                } => {
+                    let ipc_cmd = IpcCommand::FsRead {
+                        peer: cli.peer,
+                        node: target_node,
+                        wait_secs,
+                        path,
+                        offset,
+                        max_bytes,
+                    };
+                    execute_via_daemon(&active_state, ipc_cmd, started).await
+                }
+                Commands::Write {
+                    path,
+                    content,
+                    from_file,
+                    append,
+                } => {
+                    let data = match (content, from_file) {
+                        (Some(text), None) => text.into_bytes(),
+                        (None, Some(local)) => std::fs::read(&local)?,
+                        _ => {
+                            return Err(ClientError::InvalidArgument(
+                                "provide either --content <TEXT> or --from-file <PATH>".to_string(),
+                            ));
+                        }
+                    };
+                    let ipc_cmd = IpcCommand::FsWrite {
+                        peer: cli.peer,
+                        node: target_node,
+                        wait_secs,
+                        path,
+                        data,
+                        append,
+                    };
+                    execute_via_daemon(&active_state, ipc_cmd, started).await
+                }
+                Commands::Pull {
+                    remote_path,
+                    local_path,
+                } => {
+                    let abs_local = absolutize_local_path(&local_path)?;
+                    let mut out = execute_via_daemon(
+                        &active_state,
+                        IpcCommand::Pull {
+                            peer: cli.peer,
+                            node: target_node,
+                            wait_secs,
+                            remote_path,
+                            local_path: abs_local,
+                        },
+                        started,
+                    )
+                    .await?;
+                    if let Some(rest) = out.stdout.strip_prefix("path=") {
+                        out.stdout = format!("pulled={rest}");
+                    }
+                    Ok(out)
+                }
+                Commands::Push {
+                    local_path,
+                    remote_path,
+                    chunk_size,
+                } => {
+                    let abs_local = absolutize_local_path(&local_path)?;
+                    let mut out = execute_via_daemon(
+                        &active_state,
+                        IpcCommand::Push {
+                            peer: cli.peer,
+                            node: target_node,
+                            wait_secs,
+                            local_path: abs_local,
+                            remote_path,
+                            chunk_size: Some(chunk_size),
+                        },
+                        started,
+                    )
+                    .await?;
+                    if let Some(rest) = out.stdout.strip_prefix("path=") {
+                        out.stdout = format!("pushed={rest}");
+                    }
+                    Ok(out)
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    // 3. Stateless Direct QUIC Connection Mode (100% backward-compatible fallback)
+    let resolved = load_and_resolve_settings(&cli)?;
     let mut client = OrbinvexaClient::connect_hub(resolved.to_endpoint_config()).await?;
 
     let outcome = match cli.command {
@@ -448,6 +698,10 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 report.duration_ms,
             ))
         }
+        Commands::Up { .. }
+        | Commands::Status
+        | Commands::Down
+        | Commands::DaemonServe { .. } => unreachable!(),
     };
 
     client.close();
@@ -525,8 +779,7 @@ mod tests {
     #[test]
     fn json_output_schema_is_single_line_and_fixed() {
         let ok = AgentJsonOutput::success(
-            "channel_id=ch_01 peer_id=1 max_peers=2 chunk_size=262144\ninvite_key=orbx_abc"
-                .to_string(),
+            "daemon=online pid=100 ipc=127.0.0.1:5000\ninvite_key=orbx_abc".to_string(),
             String::new(),
             0,
             15,
@@ -536,12 +789,18 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid json");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["exit_code"], 0);
-        assert!(parsed["stdout"].as_str().unwrap().contains("invite_key=orbx_abc"));
+        assert!(
+            parsed["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("invite_key=orbx_abc")
+        );
         assert_eq!(parsed["stderr"], "");
         assert!(parsed["error_code"].is_null());
         assert_eq!(parsed["duration_ms"], 15);
 
-        let err = AgentJsonOutput::failure(ErrorCode::PolicyViolation, "strict-blind".to_string(), 7);
+        let err =
+            AgentJsonOutput::failure(ErrorCode::PolicyViolation, "strict-blind".to_string(), 7);
         let err_line = err.to_json_line();
         assert!(!err_line.contains('\n'));
         let parsed_err: serde_json::Value = serde_json::from_str(&err_line).expect("valid json");
@@ -552,27 +811,116 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_config_key_node_strict_blind_and_json() {
-        let parsed = Cli::try_parse_from([
+    fn cli_parses_daemon_up_status_down_and_zero_flag_exec() {
+        // Zero-flag exec (daemon auto-routed)
+        let zero_exec = Cli::try_parse_from([
             "orbinvexa",
-            "-c",
-            "orbin.yaml",
-            "--key",
-            "orbx_test",
-            "--node",
-            "gpu-worker-01",
-            "--strict-blind",
             "exec",
-            "--shell",
-            "powershell",
-            "Write-Output 'Merhaba'",
+            "--node",
+            "worker-01",
+            "whoami",
             "--json",
         ])
-        .expect("parse exec");
-        assert!(parsed.json);
-        assert!(parsed.strict_blind);
-        assert_eq!(parsed.config, Some(PathBuf::from("orbin.yaml")));
-        assert_eq!(parsed.key.as_deref(), Some("orbx_test"));
-        assert_eq!(parsed.node.as_deref(), Some("gpu-worker-01"));
+        .expect("parse zero-flag exec");
+        assert!(zero_exec.json);
+        assert!(!zero_exec.no_daemon);
+        assert_eq!(zero_exec.node.as_deref(), Some("worker-01"));
+        assert!(zero_exec.channel.is_none());
+
+        // `up --create-channel`
+        let up_cmd = Cli::try_parse_from([
+            "orbinvexa",
+            "--state-file",
+            "tmp_daemon.json",
+            "up",
+            "--create-channel",
+            "--max-peers",
+            "8",
+        ])
+        .expect("parse up");
+        assert_eq!(up_cmd.state_file, Some(PathBuf::from("tmp_daemon.json")));
+        assert!(matches!(
+            up_cmd.command,
+            Commands::Up {
+                create_channel: true,
+                max_peers: 8,
+                foreground: false,
+                ..
+            }
+        ));
+
+        // `status` and `down`
+        assert!(matches!(
+            Cli::try_parse_from(["orbinvexa", "status", "--json"])
+                .expect("status")
+                .command,
+            Commands::Status
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["orbinvexa", "down"])
+                .expect("down")
+                .command,
+            Commands::Down
+        ));
+    }
+
+    #[tokio::test]
+    async fn cli_status_and_down_clean_stale_state_gracefully() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "orbinvexa_cli_test_state_{}_{nanos}.json",
+            std::process::id()
+        ));
+
+        // Seed a stale state file pointing to an unused closed loopback port
+        let dead_addr = {
+            let (l, addr) = orbinvexa_client_core::daemon::bind_loopback_listener()
+                .await
+                .expect("bind");
+            drop(l);
+            addr
+        };
+        let stale = orbinvexa_client_core::daemon::DaemonStateFile {
+            pid: 999_998,
+            addr: dead_addr,
+            ipc_token: "2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            hub: "127.0.0.1:4433".to_string(),
+            channel_id: "ch_stale".to_string(),
+            nickname_policy: proto::NicknamePolicy::Blind,
+            started_at_ms: 1,
+        };
+        orbinvexa_client_core::daemon::write_state_file(&state_path, &stale)
+            .expect("write stale");
+        assert!(state_path.exists());
+
+        // `status` cleans up the stale file and reports PeerDisconnected
+        let status_cli = Cli::try_parse_from([
+            "orbinvexa",
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .expect("parse");
+        let err = run_cli(status_cli).await.expect_err("stale daemon offline");
+        assert_eq!(err.error_code(), ErrorCode::PeerDisconnected);
+        assert!(!state_path.exists());
+
+        // `down` when already stopped succeeds idempotently with valid 6-field JSON
+        let down_cli = Cli::try_parse_from([
+            "orbinvexa",
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "down",
+            "--json",
+        ])
+        .expect("parse down");
+        let down_out = run_cli(down_cli).await.expect("down ok");
+        assert!(down_out.ok);
+        assert!(down_out.stdout.contains("daemon=already_stopped"));
     }
 }
