@@ -38,8 +38,11 @@ const BULK_STREAM_PRIORITY: i32 = -10;
 /// Stream inactivity timeout (Slow-Loris / hung-stream cleanup after 60s of zero byte movement).
 const STREAM_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Periodic sweep interval for idle session timeout and critical-pressure eviction.
-const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// Periodic sweep interval for channel TTL / Master grace lifecycle reaping (200ms).
+const LIFECYCLE_SWEEP_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Number of lifecycle sweep ticks per idle-session eviction sweep (5 * 200ms = 1s).
+const IDLE_SWEEP_EVERY_N_TICKS: u32 = 5;
 
 /// Channel-backed [`PeerControlSink`] forwarding outbound [`ControlMsg`]s to a peer's Stream 0 writer.
 struct ChannelControlSink {
@@ -143,6 +146,7 @@ impl QuicHubServer {
     fn spawn_idle_sweeper(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let server = Arc::clone(self);
         tokio::spawn(async move {
+            let mut tick: u32 = 0;
             loop {
                 tokio::select! {
                     biased;
@@ -151,10 +155,17 @@ impl QuicHubServer {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(IDLE_SWEEP_INTERVAL) => {
-                        let evicted = server.hub.sweep_idle_peers(server.as_ref());
-                        if !evicted.is_empty() {
-                            debug!(count = evicted.len(), "idle sweeper evicted silent peer(s)");
+                    _ = tokio::time::sleep(LIFECYCLE_SWEEP_INTERVAL) => {
+                        let reaped = server.hub.sweep_expired_channels(server.as_ref());
+                        if reaped > 0 {
+                            info!(count = reaped, "lifecycle reaper closed expired/orphaned channel(s)");
+                        }
+                        tick = tick.wrapping_add(1);
+                        if tick % IDLE_SWEEP_EVERY_N_TICKS == 0 {
+                            let evicted = server.hub.sweep_idle_peers(server.as_ref());
+                            if !evicted.is_empty() {
+                                debug!(count = evicted.len(), "idle sweeper evicted silent peer(s)");
+                            }
                         }
                     }
                 }
@@ -278,13 +289,16 @@ impl QuicHubServer {
             .await;
 
         self.peer_connections.remove(&peer_id);
-        self.hub
-            .on_peer_disconnected(peer_id, disconnect_reason.clone());
+        self.hub.on_peer_disconnected_with_endpoint(
+            peer_id,
+            disconnect_reason.clone(),
+            Some(self.as_ref()),
+        );
         info!(%peer_id, reason = %disconnect_reason, "peer disconnected");
     }
 
     async fn run_peer_session(
-        &self,
+        self: &Arc<Self>,
         peer_id: PeerId,
         connection: quinn::Connection,
         ctrl_tx: mpsc::Sender<ControlMsg>,
@@ -328,13 +342,19 @@ impl QuicHubServer {
 
         // Inbound control reader task.
         let hub_for_ctrl = Arc::clone(&self.hub);
+        let endpoint_for_ctrl: Arc<dyn RelayEndpointPort> = Arc::clone(self) as _;
         let conn_for_ctrl = connection.clone();
         let ctrl_reader_handle = tokio::spawn(async move {
             loop {
                 match read_control_frame(&mut ctrl_recv).await {
                     Ok(Some(msg)) => {
-                        let (reply, decision) =
-                            hub_for_ctrl.handle_control_msg(peer_id, msg).await;
+                        let (reply, decision) = hub_for_ctrl
+                            .handle_control_msg_with_endpoint(
+                                peer_id,
+                                msg,
+                                Some(endpoint_for_ctrl.as_ref()),
+                            )
+                            .await;
                         match decision {
                             RateLimitDecision::Drop => {
                                 conn_for_ctrl.close(2u32.into(), b"rate limited");

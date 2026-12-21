@@ -12,6 +12,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -26,6 +27,14 @@ pub const DEFAULT_RATE_LIMIT_REFILL_PER_SEC: f64 = 6.0;
 pub const DEFAULT_RATE_LIMIT_MAX_AUTH_STRIKES: u32 = 5;
 /// Default IP silent-drop ban duration in seconds.
 pub const DEFAULT_RATE_LIMIT_BAN_SECS: u64 = 30;
+/// Default channel lifetime (TTL) in seconds when omitted by the creator (1 hour).
+pub const DEFAULT_CHANNEL_TTL_SECS: u64 = 3600;
+/// Default Hub upper bound for channel lifetime (TTL) in seconds (24 hours; `0` = unlimited opt-in).
+pub const DEFAULT_MAX_CHANNEL_TTL_SECS: u64 = 86_400;
+/// Default Master grace period in seconds after unexpected owner disconnect (3 minutes; `0` = instant close).
+pub const DEFAULT_MASTER_GRACE_TIMEOUT_SECS: u64 = 180;
+/// Default policy for requiring channel passwords (`false` allows explicit local `--no-channel-password`).
+pub const DEFAULT_REQUIRE_CHANNEL_PASSWORD: bool = false;
 
 /// Safe default concurrency cap for `Argon2id` password hashing/verification (19.5 MiB/call):
 /// `available_parallelism.clamp(1, 4).min(2)` (2 on typical servers, 1 on single-core VMs).
@@ -112,6 +121,10 @@ pub struct HubFileConfig {
     pub evict_idle_under_pressure: Option<bool>,
     pub bulk_cap_mbps: Option<f64>,
     pub max_concurrent_kdf: Option<usize>,
+    pub default_channel_ttl_secs: Option<u64>,
+    pub max_channel_ttl_secs: Option<u64>,
+    pub master_grace_timeout_secs: Option<u64>,
+    pub require_channel_password: Option<bool>,
 }
 
 impl Drop for HubFileConfig {
@@ -210,6 +223,10 @@ pub struct HubCliOverrides {
     pub evict_idle_under_pressure: Option<bool>,
     pub bulk_cap_mbps: Option<f64>,
     pub max_concurrent_kdf: Option<usize>,
+    pub default_channel_ttl_secs: Option<u64>,
+    pub max_channel_ttl_secs: Option<u64>,
+    pub master_grace_timeout_secs: Option<u64>,
+    pub require_channel_password: Option<bool>,
 }
 
 impl Drop for HubCliOverrides {
@@ -249,6 +266,14 @@ pub struct HubConfig {
     pub evict_idle_under_pressure: bool,
     pub bulk_cap_mbps: Option<f64>,
     pub max_concurrent_kdf: usize,
+    /// Default channel TTL in seconds when creator does not request a custom TTL (default: 3600).
+    pub default_channel_ttl_secs: u64,
+    /// Maximum allowed channel TTL in seconds (`0` = unlimited opt-in; default: 86400).
+    pub max_channel_ttl_secs: u64,
+    /// Grace period in seconds after unexpected Master disconnect before closing the channel (default: 180; `0` = immediate).
+    pub master_grace_timeout_secs: u64,
+    /// When `true`, Hub rejects channel creation requests without a password (default: `false`).
+    pub require_channel_password: bool,
 }
 
 impl Default for HubConfig {
@@ -277,11 +302,37 @@ impl Default for HubConfig {
             evict_idle_under_pressure: true,
             bulk_cap_mbps: None,
             max_concurrent_kdf: default_max_concurrent_kdf(),
+            default_channel_ttl_secs: DEFAULT_CHANNEL_TTL_SECS,
+            max_channel_ttl_secs: DEFAULT_MAX_CHANNEL_TTL_SECS,
+            master_grace_timeout_secs: DEFAULT_MASTER_GRACE_TIMEOUT_SECS,
+            require_channel_password: DEFAULT_REQUIRE_CHANNEL_PASSWORD,
         }
     }
 }
 
 impl HubConfig {
+    /// Resolves the effective mandatory channel TTL clamped against `max_channel_ttl_secs`.
+    ///
+    /// - If `max_channel_ttl_secs > 0`: both oversized values and `0` (unlimited request)
+    ///   are clamped to `max_channel_ttl_secs`.
+    /// - If `max_channel_ttl_secs == 0`: `0` yields `None` (unlimited opt-in), positive values apply as-is.
+    pub fn resolve_effective_channel_ttl(&self, requested_ttl_secs: Option<u64>) -> Option<Duration> {
+        let base = requested_ttl_secs.unwrap_or(self.default_channel_ttl_secs);
+        if self.max_channel_ttl_secs == 0 {
+            if base == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(base))
+            }
+        } else {
+            let clamped = if base == 0 {
+                self.max_channel_ttl_secs
+            } else {
+                base.min(self.max_channel_ttl_secs)
+            };
+            Some(Duration::from_secs(clamped))
+        }
+    }
     /// Returns the socket address to bind the QUIC endpoint to.
     #[inline]
     pub fn socket_addr(&self) -> SocketAddr {
@@ -456,6 +507,18 @@ impl HubConfig {
             if let Some(v) = f.max_concurrent_kdf {
                 cfg.max_concurrent_kdf = v;
             }
+            if let Some(v) = f.default_channel_ttl_secs {
+                cfg.default_channel_ttl_secs = v;
+            }
+            if let Some(v) = f.max_channel_ttl_secs {
+                cfg.max_channel_ttl_secs = v;
+            }
+            if let Some(v) = f.master_grace_timeout_secs {
+                cfg.master_grace_timeout_secs = v;
+            }
+            if let Some(v) = f.require_channel_password {
+                cfg.require_channel_password = v;
+            }
         }
 
         if let Some(v) = overrides.bind_ip {
@@ -524,6 +587,18 @@ impl HubConfig {
         }
         if let Some(v) = overrides.max_concurrent_kdf {
             cfg.max_concurrent_kdf = v;
+        }
+        if let Some(v) = overrides.default_channel_ttl_secs {
+            cfg.default_channel_ttl_secs = v;
+        }
+        if let Some(v) = overrides.max_channel_ttl_secs {
+            cfg.max_channel_ttl_secs = v;
+        }
+        if let Some(v) = overrides.master_grace_timeout_secs {
+            cfg.master_grace_timeout_secs = v;
+        }
+        if let Some(v) = overrides.require_channel_password {
+            cfg.require_channel_password = v;
         }
 
         if local_open {

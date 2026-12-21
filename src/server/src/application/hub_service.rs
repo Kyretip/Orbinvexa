@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -64,6 +64,8 @@ pub struct HubService {
     kdf_semaphore: ArcSwap<Semaphore>,
     kdf_acquire_timeout: Duration,
     pressure_evict_min_idle: Duration,
+    channel_ttl_override: Option<Duration>,
+    master_grace_override: Option<Duration>,
     dummy_phc: Zeroizing<String>,
     next_peer_id: AtomicU32,
     peers: DashMap<PeerId, PeerEntry>,
@@ -96,6 +98,8 @@ impl HubService {
             kdf_semaphore: ArcSwap::from_pointee(Semaphore::new(kdf_permits)),
             kdf_acquire_timeout: DEFAULT_KDF_ACQUIRE_TIMEOUT,
             pressure_evict_min_idle: DEFAULT_PRESSURE_EVICT_MIN_IDLE,
+            channel_ttl_override: None,
+            master_grace_override: None,
             dummy_phc,
             // PeerId(0) is reserved for PeerId::HUB
             next_peer_id: AtomicU32::new(1),
@@ -114,6 +118,25 @@ impl HubService {
     pub fn with_pressure_evict_min_idle(mut self, min_idle: Duration) -> Self {
         self.pressure_evict_min_idle = min_idle;
         self
+    }
+
+    /// Overrides the effective channel TTL duration (useful for sub-second deterministic tests).
+    pub fn with_channel_ttl_override(mut self, ttl: Duration) -> Self {
+        self.channel_ttl_override = Some(ttl);
+        self
+    }
+
+    /// Overrides the Master grace timeout duration (useful for sub-second deterministic tests).
+    pub fn with_master_grace_override(mut self, grace: Duration) -> Self {
+        self.master_grace_override = Some(grace);
+        self
+    }
+
+    #[inline]
+    fn effective_master_grace(&self) -> Duration {
+        self.master_grace_override.unwrap_or_else(|| {
+            Duration::from_secs(self.config.snapshot().master_grace_timeout_secs)
+        })
     }
 
     /// Returns a reference to the shared runtime configuration.
@@ -197,6 +220,18 @@ impl HubService {
         peer_id: PeerId,
         msg: ControlMsg,
     ) -> (Option<ControlMsg>, RateLimitDecision) {
+        self.handle_control_msg_with_endpoint(peer_id, msg, None)
+            .await
+    }
+
+    /// Handles a single control-plane [`ControlMsg`] with an optional [`RelayEndpointPort`]
+    /// so owner-initiated `CloseChannel` can immediately terminate all other peers' QUIC connections.
+    pub async fn handle_control_msg_with_endpoint(
+        &self,
+        peer_id: PeerId,
+        msg: ControlMsg,
+        endpoint: Option<&dyn RelayEndpointPort>,
+    ) -> (Option<ControlMsg>, RateLimitDecision) {
         let remote_ip = match self.peers.get(&peer_id) {
             Some(entry) => {
                 entry
@@ -242,11 +277,55 @@ impl HubService {
                 chunk_size,
             } => {
                 let res = self
-                    .handle_create_channel(peer_id, password.as_deref(), max_peers, chunk_size)
+                    .handle_create_channel(
+                        peer_id,
+                        password.as_deref(),
+                        max_peers,
+                        chunk_size,
+                        None,
+                        false,
+                    )
                     .await;
                 if let Some(ref mut p) = password {
                     p.zeroize();
                 }
+                (Some(res), rate_decision)
+            }
+            ControlMsg::CreateChannelV2 {
+                mut password,
+                max_peers,
+                chunk_size,
+                requested_ttl_secs,
+            } => {
+                let res = self
+                    .handle_create_channel(
+                        peer_id,
+                        password.as_deref(),
+                        max_peers,
+                        chunk_size,
+                        requested_ttl_secs,
+                        true,
+                    )
+                    .await;
+                if let Some(ref mut p) = password {
+                    p.zeroize();
+                }
+                (Some(res), rate_decision)
+            }
+            ControlMsg::CloseChannel {
+                channel_id,
+                mut owner_token,
+            } => {
+                let res = self.handle_close_channel_msg(peer_id, &channel_id, &owner_token, endpoint);
+                owner_token.zeroize();
+                (Some(res), rate_decision)
+            }
+            ControlMsg::ReclaimChannelOwnership {
+                channel_id,
+                mut owner_token,
+            } => {
+                let res = self.handle_reclaim_ownership(peer_id, &channel_id, &owner_token);
+                owner_token.zeroize();
                 (Some(res), rate_decision)
             }
             ControlMsg::JoinChannel {
@@ -323,6 +402,18 @@ impl HubService {
 
     /// Removes `peer_id` on disconnect and notifies all remaining peers in the same channel.
     pub fn on_peer_disconnected(&self, peer_id: PeerId, reason: impl Into<String>) {
+        self.on_peer_disconnected_with_endpoint(peer_id, reason, None);
+    }
+
+    /// Removes `peer_id` on disconnect, preserves the immediate 0-peer deletion rule,
+    /// and starts the Master grace window (or closes immediately if grace == 0) when the
+    /// channel owner disconnects without calling `CloseChannel`.
+    pub fn on_peer_disconnected_with_endpoint(
+        &self,
+        peer_id: PeerId,
+        reason: impl Into<String>,
+        endpoint: Option<&dyn RelayEndpointPort>,
+    ) {
         let reason_str = reason.into();
         let removed = self.peers.remove(&peer_id);
         let Some((_, entry)) = removed else {
@@ -337,11 +428,22 @@ impl HubService {
             return;
         };
 
+        let grace = self.effective_master_grace();
+        let mut close_immediately = false;
         let remaining_peers: Vec<PeerId> = {
             let mut should_remove_channel = false;
             let remaining = if let Some(mut channel) = self.channels.get_mut(&channel_id) {
                 let left = channel.remove_peer(peer_id);
-                should_remove_channel = channel.is_empty();
+                if channel.is_empty() {
+                    should_remove_channel = true;
+                } else if channel.owner_peer_id == Some(peer_id) {
+                    channel.owner_peer_id = None;
+                    channel.owner_disconnected_at = Some(Instant::now());
+                    if grace.is_zero() {
+                        should_remove_channel = true;
+                        close_immediately = true;
+                    }
+                }
                 left
             } else {
                 Vec::new()
@@ -352,6 +454,23 @@ impl HubService {
             }
             remaining
         };
+
+        if close_immediately {
+            for other_id in remaining_peers {
+                self.peers.remove(&other_id);
+                if let Some(ep) = endpoint {
+                    let _ = ep.disconnect_peer(
+                        other_id,
+                        "channel closed: master disconnected (grace=0s)",
+                    );
+                }
+            }
+            self.pressure.set_connection_counts(
+                self.peers.len(),
+                self.config.snapshot().max_total_connections,
+            );
+            return;
+        }
 
         let notification = ControlMsg::PeerDisconnected {
             peer_id: peer_id.as_u32(),
@@ -410,6 +529,188 @@ impl HubService {
         );
 
         Ok(count)
+    }
+
+    /// Background lifecycle reaper sweeping:
+    /// 1. Channels whose mandatory TTL (`expires_at`) has elapsed, and
+    /// 2. Orphaned channels whose Master disconnected without closing and exceeded `master_grace_timeout_secs`.
+    ///
+    /// Expired channels (including their `Argon2id` password hashes and `owner_token_hash`)
+    /// are dropped immediately from RAM and all attached peers are cleanly disconnected.
+    pub fn sweep_expired_channels(&self, endpoint: &dyn RelayEndpointPort) -> usize {
+        let now = Instant::now();
+        let grace = self.effective_master_grace();
+
+        let expired: Vec<(ChannelId, &'static str)> = self
+            .channels
+            .iter()
+            .filter_map(|entry| {
+                let ch = entry.value();
+                if ch.is_expired(now) {
+                    Some((entry.key().clone(), "channel TTL expired"))
+                } else if ch.is_owner_grace_expired(now, grace) {
+                    Some((
+                        entry.key().clone(),
+                        "channel closed: master grace period expired",
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut closed_channels = 0usize;
+        for (channel_id, reason) in expired {
+            if let Some((_, channel)) = self.channels.remove(&channel_id) {
+                closed_channels += 1;
+                let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
+                for pid in peer_ids {
+                    self.peers.remove(&pid);
+                    let _ = endpoint.disconnect_peer(pid, reason);
+                }
+            }
+        }
+
+        if closed_channels > 0 {
+            self.pressure.set_connection_counts(
+                self.peers.len(),
+                self.config.snapshot().max_total_connections,
+            );
+        }
+
+        closed_channels
+    }
+
+    /// Handles owner-authenticated `ControlMsg::CloseChannel`.
+    fn handle_close_channel_msg(
+        &self,
+        requester_id: PeerId,
+        channel_id_raw: &str,
+        owner_token: &[u8; 32],
+        endpoint: Option<&dyn RelayEndpointPort>,
+    ) -> ControlMsg {
+        let channel_id = match ChannelId::new(channel_id_raw) {
+            Ok(id) => id,
+            Err(err) => {
+                return ControlMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    msg: err.to_string(),
+                };
+            }
+        };
+
+        let authorized = match self.channels.get(&channel_id) {
+            Some(ch) => ch.verify_owner_token(owner_token),
+            None => {
+                return ControlMsg::Error {
+                    code: ErrorCode::ChannelNotFound,
+                    msg: format!("channel '{channel_id}' not found"),
+                };
+            }
+        };
+
+        if !authorized {
+            return ControlMsg::Error {
+                code: ErrorCode::PermissionDenied,
+                msg: "permission denied: invalid channel owner_token".to_string(),
+            };
+        }
+
+        let Some((_, channel)) = self.channels.remove(&channel_id) else {
+            return ControlMsg::Error {
+                code: ErrorCode::ChannelNotFound,
+                msg: format!("channel '{channel_id}' not found"),
+            };
+        };
+
+        let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
+        let mut disconnected_peers = 0u32;
+
+        for pid in peer_ids {
+            if pid == requester_id {
+                if let Some(mut entry) = self.peers.get_mut(&pid) {
+                    entry.peer.channel_id = None;
+                    entry.peer.role = None;
+                }
+                continue;
+            }
+            self.peers.remove(&pid);
+            disconnected_peers = disconnected_peers.saturating_add(1);
+            if let Some(ep) = endpoint {
+                let _ = ep.disconnect_peer(pid, "channel closed by owner");
+            }
+        }
+        self.pressure.set_connection_counts(
+            self.peers.len(),
+            self.config.snapshot().max_total_connections,
+        );
+
+        ControlMsg::ChannelClosed {
+            channel_id: channel_id.into_inner(),
+            disconnected_peers,
+        }
+    }
+
+    /// Handles owner-authenticated `ControlMsg::ReclaimChannelOwnership` during the grace window.
+    fn handle_reclaim_ownership(
+        &self,
+        requester_id: PeerId,
+        channel_id_raw: &str,
+        owner_token: &[u8; 32],
+    ) -> ControlMsg {
+        let channel_id = match ChannelId::new(channel_id_raw) {
+            Ok(id) => id,
+            Err(err) => {
+                return ControlMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    msg: err.to_string(),
+                };
+            }
+        };
+
+        let peer_in_channel = self
+            .peers
+            .get(&requester_id)
+            .and_then(|e| e.peer.channel_id.clone())
+            .is_some_and(|cid| cid == channel_id);
+        if !peer_in_channel {
+            return ControlMsg::Error {
+                code: ErrorCode::PermissionDenied,
+                msg: "must join channel before reclaiming ownership".to_string(),
+            };
+        }
+
+        let mut ch = match self.channels.get_mut(&channel_id) {
+            Some(c) => c,
+            None => {
+                return ControlMsg::Error {
+                    code: ErrorCode::ChannelNotFound,
+                    msg: format!("channel '{channel_id}' not found"),
+                };
+            }
+        };
+
+        if !ch.verify_owner_token(owner_token) {
+            return ControlMsg::Error {
+                code: ErrorCode::PermissionDenied,
+                msg: "permission denied: invalid channel owner_token".to_string(),
+            };
+        }
+
+        ch.owner_peer_id = Some(requester_id);
+        ch.owner_disconnected_at = None;
+        ch.peers.insert(requester_id, PeerRole::Host);
+        let remaining_ttl_secs = ch.remaining_ttl_secs(Instant::now());
+        drop(ch);
+
+        if let Some(mut entry) = self.peers.get_mut(&requester_id) {
+            entry.peer.role = Some(PeerRole::Host);
+        }
+
+        ControlMsg::OwnershipReclaimed {
+            channel_id: channel_id.into_inner(),
+            effective_ttl_secs: remaining_ttl_secs,
+        }
     }
 
     /// Adds `ip` to the live manual IP blocklist.
@@ -828,6 +1129,8 @@ impl HubService {
         password: Option<&str>,
         requested_max_peers: u16,
         requested_chunk_size: u32,
+        requested_ttl_secs: Option<u64>,
+        is_v2: bool,
     ) -> ControlMsg {
         let cfg = self.config.snapshot();
 
@@ -863,6 +1166,14 @@ impl HubService {
             return ControlMsg::Error {
                 code: ErrorCode::InvalidMessage,
                 msg: "peer is already attached to a channel".to_string(),
+            };
+        }
+
+        if cfg.require_channel_password && password.is_none() {
+            return ControlMsg::Error {
+                code: ErrorCode::PolicyViolation,
+                msg: "hub policy requires a channel password (require_channel_password=true)"
+                    .to_string(),
             };
         }
 
@@ -937,7 +1248,23 @@ impl HubService {
             }
         };
 
-        let channel = Channel::new(channel_id.clone(), peer_id, rules, password_hash);
+        let mut owner_token = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *owner_token);
+        let owner_token_hash = *crypto::hash_bytes(&*owner_token).as_bytes();
+
+        let effective_ttl = self
+            .channel_ttl_override
+            .or_else(|| cfg.resolve_effective_channel_ttl(requested_ttl_secs));
+        let effective_ttl_secs = effective_ttl.map(|d| d.as_secs());
+
+        let channel = Channel::new(
+            channel_id.clone(),
+            peer_id,
+            rules,
+            password_hash,
+            owner_token_hash,
+            effective_ttl,
+        );
         self.channels.insert(channel_id.clone(), channel);
 
         if let Some(mut entry) = self.peers.get_mut(&peer_id) {
@@ -945,11 +1272,22 @@ impl HubService {
             entry.peer.role = Some(PeerRole::Host);
         }
 
-        ControlMsg::ChannelCreated {
-            channel_id: channel_id.into_inner(),
-            peer_id: peer_id.as_u32(),
-            max_peers: rules.max_peers,
-            chunk_size: rules.chunk_size,
+        if is_v2 {
+            ControlMsg::ChannelCreatedV2 {
+                channel_id: channel_id.into_inner(),
+                peer_id: peer_id.as_u32(),
+                max_peers: rules.max_peers,
+                chunk_size: rules.chunk_size,
+                owner_token: *owner_token,
+                effective_ttl_secs,
+            }
+        } else {
+            ControlMsg::ChannelCreated {
+                channel_id: channel_id.into_inner(),
+                peer_id: peer_id.as_u32(),
+                max_peers: rules.max_peers,
+                chunk_size: rules.chunk_size,
+            }
         }
     }
 

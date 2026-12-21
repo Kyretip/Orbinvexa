@@ -1969,3 +1969,453 @@ async fn anti_oracle_uniform_errors_dummy_kdf_and_password_strength() {
         "remaining 3 fake-channel probes must be throttled by kdf_semaphore (dummy KDF active)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FAZ 12 — Channel Ownership (`CloseChannel`), Master Grace Period & Mandatory TTL
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn close_channel_owner_token_auth_and_immediate_termination() {
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+    let mut ov = HubCliOverrides::default();
+    ov.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov.bind_port = Some(0);
+    ov.local_open = true;
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig::from_hub_config(&cfg)));
+    let hub = Arc::new(HubService::new(SharedHubConfig::new(cfg), hasher, limiter));
+    let server = QuicHubServer::bind(Arc::clone(&hub), vec!["localhost".to_string()]).expect("bind");
+    let addr = server.active_addr();
+
+    let ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    // Master connects & creates channel via CreateChannelV2
+    let conn_master = ep.connect(addr, "localhost").expect("c1").await.expect("hs1");
+    let (mut m_send, mut m_recv, _) = open_control_and_read_caps(&conn_master).await;
+    write_control_frame(
+        &mut m_send,
+        &ControlMsg::CreateChannelV2 {
+            password: Some("CloseOwnerPass#2026".to_string()),
+            max_peers: 4,
+            chunk_size: 65_536,
+            requested_ttl_secs: Some(1800),
+        },
+    )
+    .await
+    .expect("send create v2");
+
+    let (channel_id, owner_token, effective_ttl) = match read_control_frame(&mut m_recv)
+        .await
+        .expect("read created v2")
+    {
+        Some(ControlMsg::ChannelCreatedV2 {
+            channel_id,
+            owner_token,
+            effective_ttl_secs,
+            ..
+        }) => (channel_id, owner_token, effective_ttl_secs),
+        other => panic!("expected ChannelCreatedV2, got {other:?}"),
+    };
+    assert_eq!(effective_ttl, Some(1800));
+
+    // Node joins the channel
+    let conn_node = ep.connect(addr, "localhost").expect("c2").await.expect("hs2");
+    let (mut n_send, mut n_recv, _) = open_control_and_read_caps(&conn_node).await;
+    write_control_frame(
+        &mut n_send,
+        &ControlMsg::JoinChannel {
+            channel_id: channel_id.clone(),
+            password: Some("CloseOwnerPass#2026".to_string()),
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("node join");
+    let _ = read_control_frame(&mut n_recv).await.expect("peer1");
+    let _ = read_control_frame(&mut n_recv).await.expect("peer2");
+    let _ = read_control_frame(&mut m_recv).await.expect("master notified");
+
+    // 1. Unauthorized Node tries CloseChannel with fake owner_token -> PermissionDenied!
+    let mut wrong_token = owner_token;
+    wrong_token[0] ^= 0xFF;
+    write_control_frame(
+        &mut n_send,
+        &ControlMsg::CloseChannel {
+            channel_id: channel_id.clone(),
+            owner_token: wrong_token,
+        },
+    )
+    .await
+    .expect("node close attempt");
+    match read_control_frame(&mut n_recv).await.expect("read denied") {
+        Some(ControlMsg::Error {
+            code: ErrorCode::PermissionDenied,
+            ..
+        }) => {}
+        other => panic!("expected PermissionDenied for unauthorized CloseChannel, got {other:?}"),
+    }
+    assert_eq!(hub.status_snapshot(addr).channels.len(), 1);
+
+    // 2. Authorized Master sends CloseChannel with real owner_token -> immediate wipe & Node drop!
+    write_control_frame(
+        &mut m_send,
+        &ControlMsg::CloseChannel {
+            channel_id: channel_id.clone(),
+            owner_token,
+        },
+    )
+    .await
+    .expect("master close");
+    match read_control_frame(&mut m_recv).await.expect("read closed") {
+        Some(ControlMsg::ChannelClosed {
+            channel_id: cid,
+            disconnected_peers,
+        }) => {
+            assert_eq!(cid, channel_id);
+            assert_eq!(disconnected_peers, 1);
+        }
+        other => panic!("expected ChannelClosed, got {other:?}"),
+    }
+
+    // Channel + Argon2id hash must be wiped from Hub RAM immediately
+    assert!(hub.status_snapshot(addr).channels.is_empty());
+
+    // Node's QUIC connection must close immediately
+    let node_close_reason = tokio::time::timeout(Duration::from_secs(2), conn_node.closed())
+        .await
+        .expect("node dropped immediately on CloseChannel");
+    assert!(
+        node_close_reason.to_string().contains("channel closed by owner"),
+        "unexpected node close reason: {node_close_reason}"
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn master_grace_period_reclaim_expiry_and_zero_peer_rule() {
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+    let mut ov = HubCliOverrides::default();
+    ov.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov.bind_port = Some(0);
+    ov.local_open = true;
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig::from_hub_config(&cfg)));
+    let hub = Arc::new(
+        HubService::new(SharedHubConfig::new(cfg), hasher, limiter)
+            .with_master_grace_override(Duration::from_millis(350)),
+    );
+    let server = QuicHubServer::bind(Arc::clone(&hub), vec!["localhost".to_string()]).expect("bind");
+    let addr = server.active_addr();
+    let ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    // --- Sub-case A: Master drops unexpectedly -> Node survives during grace, then reaped after 350ms ---
+    let conn_m1 = ep.connect(addr, "localhost").expect("m1").await.expect("hs");
+    let (mut m1_s, mut m1_r, _) = open_control_and_read_caps(&conn_m1).await;
+    write_control_frame(
+        &mut m1_s,
+        &ControlMsg::CreateChannelV2 {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+            requested_ttl_secs: Some(3600),
+        },
+    )
+    .await
+    .expect("create A");
+    let ch_a = match read_control_frame(&mut m1_r).await.expect("r") {
+        Some(ControlMsg::ChannelCreatedV2 { channel_id, .. }) => channel_id,
+        other => panic!("expected ChannelCreatedV2, got {other:?}"),
+    };
+
+    let conn_n1 = ep.connect(addr, "localhost").expect("n1").await.expect("hs");
+    let (mut n1_s, mut n1_r, _) = open_control_and_read_caps(&conn_n1).await;
+    write_control_frame(
+        &mut n1_s,
+        &ControlMsg::JoinChannel {
+            channel_id: ch_a.clone(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join A");
+    let _ = read_control_frame(&mut n1_r).await.expect("p1");
+    let _ = read_control_frame(&mut n1_r).await.expect("p2");
+
+    // Master crashes / drops without sending CloseChannel
+    conn_m1.close(0u32.into(), b"master crashed");
+    let _ = tokio::time::timeout(Duration::from_secs(1), read_control_frame(&mut n1_r)).await;
+
+    // 100ms in: channel must still be alive inside grace window
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(hub.status_snapshot(addr).channels.len(), 1);
+    assert!(conn_n1.close_reason().is_none());
+
+    // After grace (350ms) + sweeper (200ms): Hub closes channel and disconnects orphaned Node!
+    let n1_close = tokio::time::timeout(Duration::from_secs(2), conn_n1.closed())
+        .await
+        .expect("orphaned node dropped after master grace timeout");
+    assert!(
+        n1_close.to_string().contains("master grace period expired"),
+        "unexpected grace close reason: {n1_close}"
+    );
+    assert!(hub.status_snapshot(addr).channels.is_empty());
+
+    // --- Sub-case B: Master disconnects, reconnects within grace & reclaims ownership -> survives! ---
+    let conn_m2 = ep.connect(addr, "localhost").expect("m2").await.expect("hs");
+    let (mut m2_s, mut m2_r, _) = open_control_and_read_caps(&conn_m2).await;
+    write_control_frame(
+        &mut m2_s,
+        &ControlMsg::CreateChannelV2 {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+            requested_ttl_secs: Some(3600),
+        },
+    )
+    .await
+    .expect("create B");
+    let (ch_b, tok_b) = match read_control_frame(&mut m2_r).await.expect("r") {
+        Some(ControlMsg::ChannelCreatedV2 {
+            channel_id,
+            owner_token,
+            ..
+        }) => (channel_id, owner_token),
+        other => panic!("expected ChannelCreatedV2, got {other:?}"),
+    };
+
+    let conn_n2 = ep.connect(addr, "localhost").expect("n2").await.expect("hs");
+    let (mut n2_s, mut n2_r, _) = open_control_and_read_caps(&conn_n2).await;
+    write_control_frame(
+        &mut n2_s,
+        &ControlMsg::JoinChannel {
+            channel_id: ch_b.clone(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join B");
+    let _ = read_control_frame(&mut n2_r).await.expect("p1");
+    let _ = read_control_frame(&mut n2_r).await.expect("p2");
+
+    // Master drops, immediately reconnects & reclaims ownership
+    conn_m2.close(0u32.into(), b"transient drop");
+    let _ = tokio::time::timeout(Duration::from_secs(1), read_control_frame(&mut n2_r)).await;
+
+    let conn_m2_re = ep.connect(addr, "localhost").expect("m2_re").await.expect("hs");
+    let (mut m2r_s, mut m2r_r, _) = open_control_and_read_caps(&conn_m2_re).await;
+    write_control_frame(
+        &mut m2r_s,
+        &ControlMsg::JoinChannel {
+            channel_id: ch_b.clone(),
+            password: None,
+            role: PeerRole::Host,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("rejoin B");
+    let _ = read_control_frame(&mut m2r_r).await.expect("p1");
+    let _ = read_control_frame(&mut m2r_r).await.expect("p2");
+    write_control_frame(
+        &mut m2r_s,
+        &ControlMsg::ReclaimChannelOwnership {
+            channel_id: ch_b.clone(),
+            owner_token: tok_b,
+        },
+    )
+    .await
+    .expect("reclaim B");
+    match read_control_frame(&mut m2r_r).await.expect("reclaimed") {
+        Some(ControlMsg::OwnershipReclaimed { channel_id, .. }) => assert_eq!(channel_id, ch_b),
+        other => panic!("expected OwnershipReclaimed, got {other:?}"),
+    }
+
+    // Wait well past 350ms grace -> channel & Node remain alive!
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(hub.status_snapshot(addr).channels.len(), 1);
+    assert!(conn_n2.close_reason().is_none());
+
+    // --- Sub-case C: 0-Peer Rule -> when last peer disconnects, channel is deleted immediately ---
+    conn_m2_re.close(0u32.into(), b"bye");
+    conn_n2.close(0u32.into(), b"bye");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !hub.status_snapshot(addr).channels.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        hub.status_snapshot(addr).channels.is_empty(),
+        "0-peer rule must delete channel immediately without waiting for grace"
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn channel_ttl_hub_cap_enforcement_expiry_and_require_channel_password() {
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+
+    // 1. Unit verification of TTL cap clamping & require_channel_password policy
+    let mut ov_cap = HubCliOverrides::default();
+    ov_cap.local_open = true;
+    ov_cap.default_channel_ttl_secs = Some(300);
+    ov_cap.max_channel_ttl_secs = Some(600);
+    ov_cap.require_channel_password = Some(true);
+    let cfg_cap = HubConfig::from_layers(None, ov_cap, hasher.as_ref()).expect("cfg_cap");
+    assert_eq!(
+        cfg_cap.resolve_effective_channel_ttl(None),
+        Some(Duration::from_secs(300))
+    );
+    assert_eq!(
+        cfg_cap.resolve_effective_channel_ttl(Some(9999)),
+        Some(Duration::from_secs(600)),
+        "requested TTL above max_channel_ttl_secs must be clamped to Hub cap"
+    );
+    assert_eq!(
+        cfg_cap.resolve_effective_channel_ttl(Some(0)),
+        Some(Duration::from_secs(600)),
+        "requested unlimited (0) must be clamped to Hub cap when max_channel_ttl_secs > 0"
+    );
+
+    // Unlimited opt-in (`max_channel_ttl_secs = 0`)
+    let mut ov_unlim = HubCliOverrides::default();
+    ov_unlim.local_open = true;
+    ov_unlim.max_channel_ttl_secs = Some(0);
+    let cfg_unlim = HubConfig::from_layers(None, ov_unlim, hasher.as_ref()).expect("cfg_unlim");
+    assert_eq!(cfg_unlim.resolve_effective_channel_ttl(Some(0)), None);
+
+    // Test require_channel_password = true rejects passwordless channel creation
+    let limiter_cap = Arc::new(TokenBucketRateLimiter::new(
+        RateLimiterConfig::from_hub_config(&cfg_cap),
+    ));
+    let hub_cap = Arc::new(HubService::new(
+        SharedHubConfig::new(cfg_cap),
+        Arc::clone(&hasher) as _,
+        limiter_cap,
+    ));
+    struct DummySink;
+    impl crate::ports::PeerControlSink for DummySink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+    let p_cap = hub_cap
+        .register_peer(IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::new(DummySink))
+        .expect("reg");
+    let (pw_req_reply, _) = hub_cap
+        .handle_control_msg(
+            p_cap,
+            ControlMsg::CreateChannelV2 {
+                password: None,
+                max_peers: 2,
+                chunk_size: 65_536,
+                requested_ttl_secs: Some(9999),
+            },
+        )
+        .await;
+    match pw_req_reply {
+        Some(ControlMsg::Error {
+            code: ErrorCode::PolicyViolation,
+            ..
+        }) => {}
+        other => panic!("expected PolicyViolation when require_channel_password=true, got {other:?}"),
+    }
+
+    // With password, requested_ttl_secs=9999 is clamped to 600s in ChannelCreatedV2
+    let (clamped_reply, _) = hub_cap
+        .handle_control_msg(
+            p_cap,
+            ControlMsg::CreateChannelV2 {
+                password: Some("StrongPolicyPass#2026".to_string()),
+                max_peers: 2,
+                chunk_size: 65_536,
+                requested_ttl_secs: Some(9999),
+            },
+        )
+        .await;
+    match clamped_reply {
+        Some(ControlMsg::ChannelCreatedV2 {
+            effective_ttl_secs, ..
+        }) => assert_eq!(effective_ttl_secs, Some(600)),
+        other => panic!("expected ChannelCreatedV2 clamped to 600s, got {other:?}"),
+    }
+
+    // 2. Live QUIC Hub with short 300ms TTL automatically closes channel & disconnects peers!
+    let mut ov_live = HubCliOverrides::default();
+    ov_live.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov_live.bind_port = Some(0);
+    ov_live.local_open = true;
+    let cfg_live = HubConfig::from_layers(None, ov_live, hasher.as_ref()).expect("cfg_live");
+    let limiter_live = Arc::new(TokenBucketRateLimiter::new(
+        RateLimiterConfig::from_hub_config(&cfg_live),
+    ));
+    let hub_live = Arc::new(
+        HubService::new(SharedHubConfig::new(cfg_live), hasher, limiter_live)
+            .with_channel_ttl_override(Duration::from_millis(300)),
+    );
+    let server =
+        QuicHubServer::bind(Arc::clone(&hub_live), vec!["localhost".to_string()]).expect("bind");
+    let addr = server.active_addr();
+    let ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    let conn_master = ep.connect(addr, "localhost").expect("m").await.expect("hs");
+    let (mut m_s, mut m_r, _) = open_control_and_read_caps(&conn_master).await;
+    write_control_frame(
+        &mut m_s,
+        &ControlMsg::CreateChannelV2 {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+            requested_ttl_secs: Some(3600),
+        },
+    )
+    .await
+    .expect("create live");
+    let ch_id = match read_control_frame(&mut m_r).await.expect("r") {
+        Some(ControlMsg::ChannelCreatedV2 { channel_id, .. }) => channel_id,
+        other => panic!("expected ChannelCreatedV2, got {other:?}"),
+    };
+
+    let conn_node = ep.connect(addr, "localhost").expect("n").await.expect("hs");
+    let (mut n_s, mut n_r, _) = open_control_and_read_caps(&conn_node).await;
+    write_control_frame(
+        &mut n_s,
+        &ControlMsg::JoinChannel {
+            channel_id: ch_id,
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join live");
+    let _ = read_control_frame(&mut n_r).await.expect("p1");
+    let _ = read_control_frame(&mut n_r).await.expect("p2");
+
+    let master_closed = tokio::time::timeout(Duration::from_secs(2), conn_master.closed())
+        .await
+        .expect("master disconnected on TTL expiry");
+    let node_closed = tokio::time::timeout(Duration::from_secs(2), conn_node.closed())
+        .await
+        .expect("node disconnected on TTL expiry");
+    assert!(master_closed.to_string().contains("channel TTL expired"));
+    assert!(node_closed.to_string().contains("channel TTL expired"));
+    assert!(hub_live.status_snapshot(addr).channels.is_empty());
+
+    server.shutdown();
+}

@@ -128,6 +128,54 @@ pub enum ControlMsg {
 
     /// Control-plane error response.
     Error { code: ErrorCode, msg: String },
+
+    /// Host request to allocate a new blind relay channel with optional session TTL (`Faz 12`).
+    /// Appended after legacy variants to preserve bincode wire discriminant indices.
+    CreateChannelV2 {
+        password: Option<String>,
+        max_peers: u16,
+        chunk_size: u32,
+        /// Optional requested channel lifetime in seconds (clamped by Hub `max_channel_ttl_secs`).
+        requested_ttl_secs: Option<u64>,
+    },
+
+    /// Hub confirmation for `CreateChannelV2` returning an opaque 32-byte `owner_token`
+    /// (stored only as a BLAKE3 hash on the Hub) and the effective Hub-enforced TTL.
+    ChannelCreatedV2 {
+        channel_id: String,
+        peer_id: u32,
+        max_peers: u16,
+        chunk_size: u32,
+        owner_token: [u8; 32],
+        /// Effective Hub-enforced channel TTL in seconds (`None` = unlimited opt-in).
+        effective_ttl_secs: Option<u64>,
+    },
+
+    /// Owner request to immediately terminate a channel, wipe its password hash from Hub RAM,
+    /// and disconnect all attached peers/Nodes.
+    CloseChannel {
+        channel_id: String,
+        owner_token: [u8; 32],
+    },
+
+    /// Hub confirmation that `CloseChannel` succeeded.
+    ChannelClosed {
+        channel_id: String,
+        disconnected_peers: u32,
+    },
+
+    /// Owner request to reclaim channel ownership within `master_grace_timeout_secs` after rejoining.
+    ReclaimChannelOwnership {
+        channel_id: String,
+        owner_token: [u8; 32],
+    },
+
+    /// Hub confirmation that channel ownership was reclaimed and the grace timer cancelled.
+    OwnershipReclaimed {
+        channel_id: String,
+        /// Remaining channel TTL in seconds (`None` = unlimited).
+        effective_ttl_secs: Option<u64>,
+    },
 }
 
 impl fmt::Debug for ControlMsg {
@@ -218,6 +266,66 @@ impl fmt::Debug for ControlMsg {
                 .debug_struct("Error")
                 .field("code", code)
                 .field("msg", msg)
+                .finish(),
+            Self::CreateChannelV2 {
+                password,
+                max_peers,
+                chunk_size,
+                requested_ttl_secs,
+            } => f
+                .debug_struct("CreateChannelV2")
+                .field("has_password", &password.is_some())
+                .field("max_peers", max_peers)
+                .field("chunk_size", chunk_size)
+                .field("requested_ttl_secs", requested_ttl_secs)
+                .finish(),
+            Self::ChannelCreatedV2 {
+                channel_id,
+                peer_id,
+                max_peers,
+                chunk_size,
+                owner_token: _,
+                effective_ttl_secs,
+            } => f
+                .debug_struct("ChannelCreatedV2")
+                .field("channel_id", channel_id)
+                .field("peer_id", peer_id)
+                .field("max_peers", max_peers)
+                .field("chunk_size", chunk_size)
+                .field("owner_token", &"[REDACTED]")
+                .field("effective_ttl_secs", effective_ttl_secs)
+                .finish(),
+            Self::CloseChannel {
+                channel_id,
+                owner_token: _,
+            } => f
+                .debug_struct("CloseChannel")
+                .field("channel_id", channel_id)
+                .field("owner_token", &"[REDACTED]")
+                .finish(),
+            Self::ChannelClosed {
+                channel_id,
+                disconnected_peers,
+            } => f
+                .debug_struct("ChannelClosed")
+                .field("channel_id", channel_id)
+                .field("disconnected_peers", disconnected_peers)
+                .finish(),
+            Self::ReclaimChannelOwnership {
+                channel_id,
+                owner_token: _,
+            } => f
+                .debug_struct("ReclaimChannelOwnership")
+                .field("channel_id", channel_id)
+                .field("owner_token", &"[REDACTED]")
+                .finish(),
+            Self::OwnershipReclaimed {
+                channel_id,
+                effective_ttl_secs,
+            } => f
+                .debug_struct("OwnershipReclaimed")
+                .field("channel_id", channel_id)
+                .field("effective_ttl_secs", effective_ttl_secs)
                 .finish(),
         }
     }
