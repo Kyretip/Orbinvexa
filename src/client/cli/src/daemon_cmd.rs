@@ -9,7 +9,8 @@ use orbinvexa_client_core::daemon::{
 };
 use orbinvexa_client_core::{
     ClientError, HUB_VISIBLE_SECURITY_NOTICE, IDENTITY_KEY_ENV, ResolvedClientSettings, TlsPinMode,
-    load_or_create_identity_key, resolve_identity_key_path,
+    generate_ephemeral_identity_key, load_or_create_identity_key, resolve_identity_key_path,
+    secure_purge_identity_key,
 };
 use proto::{NicknamePolicy, ShellType};
 use std::io::Write;
@@ -24,14 +25,37 @@ use crate::output::AgentJsonOutput;
 
 pub const BOOT_ADDR_ENV: &str = "ORBINVEXA_DAEMON_BOOT_ADDR";
 pub const BOOT_NONCE_ENV: &str = "ORBINVEXA_DAEMON_BOOT_NONCE";
+pub const NO_CHANNEL_PASSWORD_NOTICE: &str =
+    "[NOTICE] Channel created without password (--no-channel-password)";
+
+/// Resolves the Controller Ed25519 identity: RAM-only ephemeral by default (Phase 12),
+/// or persistent on disk ONLY when `--persist-identity`, `--identity-key`, `ORBINVEXA_IDENTITY_KEY`,
+/// or `identity_key_path` in `orbin.yaml` is explicitly set.
+pub fn resolve_controller_identity(
+    persist_identity: bool,
+    explicit_path: Option<&Path>,
+) -> Result<(Arc<crypto::IdentityKeyPair>, Option<PathBuf>), ClientError> {
+    let env_set = std::env::var_os(IDENTITY_KEY_ENV).is_some_and(|v| !v.is_empty());
+    if persist_identity || explicit_path.is_some() || env_set {
+        let path = resolve_identity_key_path(explicit_path);
+        let keypair = load_or_create_identity_key(&path)?;
+        Ok((Arc::new(keypair), Some(path)))
+    } else {
+        Ok((Arc::new(generate_ephemeral_identity_key()), None))
+    }
+}
 
 /// Parameters for `orbinvexa up` / `__daemon-serve`.
 pub struct UpParams {
     pub create_channel: bool,
     pub channel_password: Option<String>,
+    pub no_channel_password: bool,
+    pub session_ttl_secs: Option<u64>,
     pub max_peers: u16,
     pub chunk_size: u32,
+    pub detach: bool,
     pub foreground: bool,
+    pub persist_identity: bool,
     pub startup_timeout_secs: u64,
     pub json_mode: bool,
     pub config_path: Option<PathBuf>,
@@ -39,12 +63,16 @@ pub struct UpParams {
 }
 
 /// Builds a [`DaemonStartConfig`] from resolved settings and `up` flags.
+#[allow(clippy::too_many_arguments)]
 pub fn build_daemon_start_config(
     resolved: &ResolvedClientSettings,
     create_channel: bool,
     channel_password: Option<String>,
+    no_channel_password: bool,
+    session_ttl_secs: Option<u64>,
     max_peers: u16,
     chunk_size: u32,
+    persist_identity: bool,
     state_path: PathBuf,
 ) -> Result<DaemonStartConfig, ClientError> {
     let effective_pw = channel_password
@@ -52,12 +80,17 @@ pub fn build_daemon_start_config(
         .or_else(|| resolved.password.clone());
 
     let channel_mode = if create_channel {
-        // Zero-config strong channel password: auto-generate 128-bit password if user omitted one.
-        let strong_pw = effective_pw.unwrap_or_else(crypto::generate_strong_password);
+        let password = if no_channel_password {
+            None
+        } else {
+            // Zero-config strong channel password: auto-generate 128-bit password if user omitted one.
+            Some(effective_pw.unwrap_or_else(crypto::generate_strong_password))
+        };
         DaemonChannelMode::Create {
-            password: Some(strong_pw),
+            password,
             max_peers,
             chunk_size,
+            requested_ttl_secs: session_ttl_secs,
         }
     } else {
         let channel_id = resolved.channel.clone().ok_or_else(|| {
@@ -72,8 +105,8 @@ pub fn build_daemon_start_config(
         }
     };
 
-    let identity_path = resolve_identity_key_path(resolved.identity_key_path.as_deref());
-    let controller_identity = Arc::new(load_or_create_identity_key(&identity_path)?);
+    let (controller_identity, persisted_path) =
+        resolve_controller_identity(persist_identity, resolved.identity_key_path.as_deref())?;
 
     Ok(DaemonStartConfig {
         endpoint: resolved
@@ -86,10 +119,12 @@ pub fn build_daemon_start_config(
             resolved.chunk_size
         },
         state_file: state_path,
+        identity_key_path: persisted_path,
     })
 }
 
-/// Executes `orbinvexa up` (either `--foreground` in-process or detached background child).
+/// Executes `orbinvexa up` (foreground by default for Docker/terminal lifecycle hygiene,
+/// or detached background child when `-d` / `--detach` is explicitly passed).
 pub async fn handle_up(
     resolved: ResolvedClientSettings,
     params: UpParams,
@@ -105,17 +140,25 @@ pub async fn handle_up(
         )));
     }
 
-    let start_cfg = build_daemon_start_config(
-        &resolved,
-        params.create_channel,
-        params.channel_password.clone(),
-        params.max_peers,
-        params.chunk_size,
-        state_path.clone(),
-    )?;
+    let run_foreground = !params.detach || params.foreground;
 
-    if params.foreground {
+    if run_foreground {
+        let start_cfg = build_daemon_start_config(
+            &resolved,
+            params.create_channel,
+            params.channel_password.clone(),
+            params.no_channel_password,
+            params.session_ttl_secs,
+            params.max_peers,
+            params.chunk_size,
+            params.persist_identity,
+            state_path.clone(),
+        )?;
+
         let daemon = start_daemon(start_cfg).await?;
+        if params.create_channel && params.no_channel_password {
+            eprintln!("{NO_CHANNEL_PASSWORD_NOTICE}");
+        }
         let report = daemon.status_report().await;
         let out = AgentJsonOutput::success(
             format_up_output(&report),
@@ -130,12 +173,12 @@ pub async fn handle_up(
         }
         let _ = std::io::stdout().flush();
 
-        let ctrl_c_handle = tokio::spawn({
+        let signal_handle = tokio::spawn({
             let shutdown_addr = report.addr;
-            let state_for_ctrlc = state_path.clone();
+            let state_for_sig = state_path.clone();
             async move {
-                if tokio::signal::ctrl_c().await.is_ok()
-                    && let Ok(st) = orbinvexa_client_core::daemon::read_state_file(&state_for_ctrlc)
+                wait_termination_signal().await;
+                if let Ok(st) = orbinvexa_client_core::daemon::read_state_file(&state_for_sig)
                     && st.addr == shutdown_addr
                 {
                     let _ = send_ipc_request_with_timeout(
@@ -150,7 +193,7 @@ pub async fn handle_up(
         });
 
         let serve_res = daemon.serve().await;
-        ctrl_c_handle.abort();
+        signal_handle.abort();
         serve_res?;
 
         return Ok(AgentJsonOutput::success(
@@ -161,7 +204,7 @@ pub async fn handle_up(
         ));
     }
 
-    // Detached background mode: bind a one-shot loopback boot notification listener.
+    // Detached background mode (`-d` / `--detach`): bind a one-shot loopback boot notification listener.
     let (boot_listener, boot_addr) = bind_loopback_listener().await?;
     let boot_nonce = IpcAuthToken::generate();
 
@@ -182,6 +225,9 @@ pub async fn handle_up(
 
     match boot_res {
         DaemonBootResult::Ready(report) => {
+            if params.create_channel && params.no_channel_password {
+                eprintln!("{NO_CHANNEL_PASSWORD_NOTICE}");
+            }
             if report.nickname_policy == NicknamePolicy::HubVisible {
                 eprintln!("{HUB_VISIBLE_SECURITY_NOTICE}");
             }
@@ -197,11 +243,15 @@ pub async fn handle_up(
 }
 
 /// Internal hidden `__daemon-serve` worker executed by the detached background child process.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_hidden_daemon_serve(
     resolved: Result<ResolvedClientSettings, ClientError>,
     create_channel: bool,
+    no_channel_password: bool,
+    session_ttl_secs: Option<u64>,
     max_peers: u16,
     chunk_size: u32,
+    persist_identity: bool,
     state_file: Option<PathBuf>,
 ) -> Result<(), ClientError> {
     let notify_target = read_boot_notify_env();
@@ -219,8 +269,11 @@ pub async fn handle_hidden_daemon_serve(
         &resolved,
         create_channel,
         None,
+        no_channel_password,
+        session_ttl_secs,
         max_peers,
         chunk_size,
+        persist_identity,
         state_path,
     ) {
         Ok(cfg) => cfg,
@@ -244,6 +297,21 @@ pub async fn handle_hidden_daemon_serve(
     }
 
     daemon.serve().await
+}
+
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn read_boot_notify_env() -> Option<(SocketAddr, Zeroizing<String>)> {
@@ -331,6 +399,9 @@ fn spawn_detached_daemon_child(
     if let Some(ref id_path) = resolved.identity_key_path {
         cmd.arg("--identity-key").arg(id_path);
     }
+    if params.persist_identity {
+        cmd.arg("--persist-identity");
+    }
 
     cmd.env("ORBINVEXA_HUB", resolved.hub.to_string());
     cmd.env(DAEMON_STATE_ENV, state_path);
@@ -369,6 +440,12 @@ fn spawn_detached_daemon_child(
     cmd.arg("__daemon-serve");
     if params.create_channel {
         cmd.arg("--create-channel");
+    }
+    if params.no_channel_password {
+        cmd.arg("--no-channel-password");
+    }
+    if let Some(ttl) = params.session_ttl_secs {
+        cmd.arg("--session-ttl").arg(ttl.to_string());
     }
     cmd.arg("--max-peers").arg(params.max_peers.to_string());
     cmd.arg("--chunk-size").arg(params.chunk_size.to_string());
@@ -443,46 +520,68 @@ pub async fn handle_status(
     }
 }
 
-/// Executes `orbinvexa down` to cleanly shut down the active daemon and delete `daemon.json`.
+/// Executes `orbinvexa down` (`--leave` leaves the Hub channel open; `--purge` also scrubs any
+/// persisted `controller_identity.key` file from disk).
 pub async fn handle_down(
     state_file: Option<&Path>,
+    leave: bool,
+    purge: bool,
+    explicit_identity_key: Option<&Path>,
     started: Instant,
 ) -> Result<AgentJsonOutput, ClientError> {
     let state_path = resolve_state_file_path(state_file);
-    let Some(state) = probe_or_clean_state(&state_path).await else {
-        return Ok(AgentJsonOutput::success(
-            "daemon=already_stopped".to_string(),
-            String::new(),
-            0,
-            started.elapsed().as_millis() as u64,
-        ));
+    let active_state = probe_or_clean_state(&state_path).await;
+
+    let mut persisted_key_from_state: Option<PathBuf> = None;
+    let status_line = if let Some(state) = active_state {
+        let pid = state.pid;
+        let channel_id = state.channel_id.clone();
+        persisted_key_from_state = state.identity_key_path.clone();
+
+        let cmd = if leave {
+            IpcCommand::ShutdownLeave
+        } else {
+            IpcCommand::Shutdown
+        };
+
+        match send_ipc_request_with_timeout(
+            state.addr,
+            &state.ipc_token,
+            cmd,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(IpcResponse::ShutdownAck) => {}
+            Ok(IpcResponse::Error { code, msg }) => return Err(ClientError::Remote { code, msg }),
+            Ok(_) | Err(_) => {}
+        }
+
+        // Wait briefly for daemon to exit and delete daemon.json; ensure removal before returning.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while state_path.exists() && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        remove_state_file(&state_path);
+
+        let channel_action = if leave { "left_open" } else { "closed" };
+        format!("daemon=stopped pid={pid} channel_id={channel_id} channel={channel_action}")
+    } else {
+        "daemon=already_stopped".to_string()
     };
 
-    let pid = state.pid;
-    let channel_id = state.channel_id.clone();
-
-    match send_ipc_request_with_timeout(
-        state.addr,
-        &state.ipc_token,
-        IpcCommand::Shutdown,
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        Ok(IpcResponse::ShutdownAck) => {}
-        Ok(IpcResponse::Error { code, msg }) => return Err(ClientError::Remote { code, msg }),
-        Ok(_) | Err(_) => {}
-    }
-
-    // Wait briefly for daemon to exit and delete daemon.json; ensure removal before returning.
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while state_path.exists() && Instant::now() < wait_deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    remove_state_file(&state_path);
+    let final_line = if purge {
+        let purge_target = persisted_key_from_state
+            .or_else(|| explicit_identity_key.map(Path::to_path_buf))
+            .unwrap_or_else(|| resolve_identity_key_path(None));
+        let purged = secure_purge_identity_key(&purge_target)?;
+        format!("{status_line} purged_identity={purged}")
+    } else {
+        status_line
+    };
 
     Ok(AgentJsonOutput::success(
-        format!("daemon=stopped pid={pid} channel_id={channel_id}"),
+        final_line,
         String::new(),
         0,
         started.elapsed().as_millis() as u64,
@@ -568,14 +667,20 @@ pub fn absolutize_local_path(path: &Path) -> Result<PathBuf, ClientError> {
 }
 
 pub fn format_up_output(report: &DaemonStatusReport) -> String {
+    let ttl_str = match report.session_ttl_secs {
+        Some(secs) => format!("{secs}s"),
+        None => "unlimited".to_string(),
+    };
     let base = format!(
-        "daemon=online pid={} ipc={} hub={} channel_id={} peer_id={} nickname_policy={}",
+        "daemon=online pid={} ipc={} hub={} channel_id={} peer_id={} nickname_policy={} session_ttl={} identity={}",
         report.pid,
         report.addr,
         report.hub,
         report.channel_id,
         report.self_peer_id,
-        report.nickname_policy
+        report.nickname_policy,
+        ttl_str,
+        report.identity_mode,
     );
     match &report.invite_key {
         Some(key) => format!("{base}\ninvite_key={key}"),
@@ -588,14 +693,20 @@ pub fn format_status_output(report: &DaemonStatusReport) -> String {
         Some(secs) => format!("{secs}s"),
         None => "none".to_string(),
     };
+    let ttl_str = match report.session_ttl_secs {
+        Some(secs) => format!("{secs}s"),
+        None => "unlimited".to_string(),
+    };
     let mut out = format!(
-        "daemon=online pid={} ipc={}\nhub={} channel_id={} peer_id={} nickname_policy={} idle_session_timeout={} evict_idle_under_pressure={} uptime_ms={}\nnodes={}",
+        "daemon=online pid={} ipc={}\nhub={} channel_id={} peer_id={} nickname_policy={} session_ttl={} identity={} idle_session_timeout={} evict_idle_under_pressure={} uptime_ms={}\nnodes={}",
         report.pid,
         report.addr,
         report.hub,
         report.channel_id,
         report.self_peer_id,
         report.nickname_policy,
+        ttl_str,
+        report.identity_mode,
         idle_timeout,
         report.evict_idle_under_pressure,
         report.uptime_ms,

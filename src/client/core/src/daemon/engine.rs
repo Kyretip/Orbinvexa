@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -48,6 +48,8 @@ pub enum DaemonChannelMode {
         password: Option<Zeroizing<String>>,
         max_peers: u16,
         chunk_size: u32,
+        /// Optional requested channel TTL in seconds (`--session-ttl`), clamped by Hub `max_channel_ttl_secs`.
+        requested_ttl_secs: Option<u64>,
     },
     /// Join an existing Hub channel (`orbinvexa up --key ...` or `--channel ...`).
     Join {
@@ -63,6 +65,9 @@ pub struct DaemonStartConfig {
     pub channel_mode: DaemonChannelMode,
     pub chunk_size: usize,
     pub state_file: PathBuf,
+    /// Present only when a persistent on-disk `controller_identity.key` is used (`--persist-identity` / `--identity-key`).
+    /// `None` indicates RAM-only ephemeral identity (Phase 12 default).
+    pub identity_key_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +104,15 @@ struct DaemonShared {
     started_at_ms: u64,
     started_instant: Instant,
     invite_key: Option<Zeroizing<String>>,
+    owner_token: Option<Zeroizing<[u8; 32]>>,
+    session_ttl_secs: Option<u64>,
+    identity_mode: String,
     state_file: PathBuf,
     transport: Arc<dyn TransportPort>,
     registry: RwLock<PeerRegistryState>,
     peer_notify: Notify,
+    channel_closed_notify: Notify,
+    close_channel_on_shutdown: AtomicBool,
     next_req_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -126,8 +136,20 @@ impl RunningDaemon {
         self.shared.ipc_addr
     }
 
-    /// Triggers graceful daemon shutdown from outside (e.g. Ctrl-C or test harness).
+    /// Triggers graceful daemon shutdown from outside (e.g. Ctrl-C, SIGTERM, or test harness),
+    /// closing the owned Hub channel by default.
     pub fn request_shutdown(&self) {
+        self.shared
+            .close_channel_on_shutdown
+            .store(true, Ordering::Release);
+        let _ = self.shared.shutdown_tx.send(true);
+    }
+
+    /// Triggers daemon shutdown while leaving the Hub channel open (`--leave`).
+    pub fn request_shutdown_leave(&self) {
+        self.shared
+            .close_channel_on_shutdown
+            .store(false, Ordering::Release);
         let _ = self.shared.shutdown_tx.send(true);
     }
 
@@ -190,6 +212,23 @@ impl RunningDaemon {
             }
         }
 
+        if shared.close_channel_on_shutdown.load(Ordering::Acquire)
+            && let Some(ref owner_token) = shared.owner_token
+        {
+            let notified = shared.channel_closed_notify.notified();
+            let send_ok = shared
+                .transport
+                .send_control(ControlMsg::CloseChannel {
+                    channel_id: shared.channel_id.clone(),
+                    owner_token: **owner_token,
+                })
+                .await
+                .is_ok();
+            if send_ok {
+                let _ = tokio::time::timeout(Duration::from_millis(300), notified).await;
+            }
+        }
+
         ctrl_handle.abort();
         cleanup_owned_state_file(&shared.state_file, shared.pid, shared.ipc_addr);
         shared.transport.close();
@@ -249,10 +288,14 @@ async fn finish_daemon_startup(
             password,
             max_peers,
             chunk_size,
+            requested_ttl_secs,
         } => {
             let pw = password.as_ref().map(|p| p.as_str().to_string());
             channel_pw_for_invite = pw.clone();
-            match client.create_channel(pw, *max_peers, *chunk_size).await {
+            match client
+                .create_channel_with_ttl(pw, *max_peers, *chunk_size, *requested_ttl_secs)
+                .await
+            {
                 Ok(h) => h,
                 Err(err) => {
                     client.close();
@@ -334,6 +377,12 @@ async fn finish_daemon_startup(
         }
     }
 
+    let identity_mode = if config.identity_key_path.is_some() {
+        "persistent".to_string()
+    } else {
+        "ephemeral".to_string()
+    };
+
     let state_record = DaemonStateFile {
         pid,
         addr: ipc_addr,
@@ -342,6 +391,7 @@ async fn finish_daemon_startup(
         channel_id: handle.channel_id.clone(),
         nickname_policy,
         started_at_ms,
+        identity_key_path: config.identity_key_path.clone(),
     };
 
     if let Err(err) = write_state_file(&config.state_file, &state_record) {
@@ -373,10 +423,15 @@ async fn finish_daemon_startup(
         started_at_ms,
         started_instant: Instant::now(),
         invite_key,
+        owner_token: handle.owner_token,
+        session_ttl_secs: handle.effective_ttl_secs,
+        identity_mode,
         state_file: config.state_file,
         transport,
         registry: RwLock::new(initial_reg),
         peer_notify: Notify::new(),
+        channel_closed_notify: Notify::new(),
+        close_channel_on_shutdown: AtomicBool::new(true),
         next_req_id: AtomicU64::new(1),
         shutdown_tx,
     });
@@ -469,6 +524,11 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
                 }
                 shared.peer_notify.notify_waiters();
                 debug!(peer_id, %reason, "node disconnected from daemon channel");
+            }
+            Ok(Some(ControlMsg::ChannelClosed { .. })) => {
+                shared.channel_closed_notify.notify_waiters();
+                let _ = shared.shutdown_tx.send(true);
+                break;
             }
             Ok(Some(ControlMsg::Error { code, msg })) => {
                 warn!(?code, %msg, "hub control-plane error received by daemon");
@@ -576,12 +636,19 @@ async fn handle_ipc_connection(shared: Arc<DaemonShared>, mut stream: TcpStream)
         return;
     }
 
-    let is_shutdown = matches!(req.command, IpcCommand::Shutdown);
+    let is_shutdown = matches!(
+        req.command,
+        IpcCommand::Shutdown | IpcCommand::ShutdownLeave
+    );
+    let close_channel = !matches!(req.command, IpcCommand::ShutdownLeave);
     let response = dispatch_ipc_command(&shared, req.command.clone()).await;
     let _ = write_ipc_frame(&mut stream, &response).await;
     let _ = stream.shutdown().await;
 
     if is_shutdown {
+        shared
+            .close_channel_on_shutdown
+            .store(close_channel, Ordering::Release);
         cleanup_owned_state_file(&shared.state_file, shared.pid, shared.ipc_addr);
         let _ = shared.shutdown_tx.send(true);
     }
@@ -591,7 +658,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
     match cmd {
         IpcCommand::Ping => IpcResponse::Pong,
         IpcCommand::Status => IpcResponse::Status(build_status_report(shared).await),
-        IpcCommand::Shutdown => IpcResponse::ShutdownAck,
+        IpcCommand::Shutdown | IpcCommand::ShutdownLeave => IpcResponse::ShutdownAck,
         IpcCommand::Exec {
             peer,
             node,
@@ -720,6 +787,8 @@ async fn build_status_report(shared: &DaemonShared) -> DaemonStatusReport {
             .invite_key
             .as_ref()
             .map(|k| k.as_str().to_string()),
+        session_ttl_secs: shared.session_ttl_secs,
+        identity_mode: shared.identity_mode.clone(),
         nodes,
     }
 }

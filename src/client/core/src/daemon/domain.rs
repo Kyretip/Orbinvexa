@@ -67,6 +67,12 @@ impl fmt::Debug for IpcAuthToken {
     }
 }
 
+/// Default identity mode label when deserializing legacy `DaemonStatusReport` payloads.
+#[inline]
+pub fn default_identity_mode() -> String {
+    "ephemeral".to_string()
+}
+
 /// On-disk JSON representation of a running `orbinvexa` background daemon (`daemon.json`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DaemonStateFile {
@@ -77,6 +83,9 @@ pub struct DaemonStateFile {
     pub channel_id: String,
     pub nickname_policy: NicknamePolicy,
     pub started_at_ms: u64,
+    /// Optional path to a persisted `controller_identity.key` (only present when `--persist-identity` / `--identity-key` was used).
+    #[serde(default)]
+    pub identity_key_path: Option<PathBuf>,
 }
 
 impl Drop for DaemonStateFile {
@@ -128,6 +137,12 @@ pub struct DaemonStatusReport {
     pub started_at_ms: u64,
     pub uptime_ms: u64,
     pub invite_key: Option<String>,
+    /// Effective Hub-enforced channel TTL in seconds (`None` = unlimited or joined channel).
+    #[serde(default)]
+    pub session_ttl_secs: Option<u64>,
+    /// Controller Ed25519 identity persistence mode (`"ephemeral"` or `"persistent"`).
+    #[serde(default = "default_identity_mode")]
+    pub identity_mode: String,
     pub nodes: Vec<ConnectedNodeInfo>,
 }
 
@@ -215,6 +230,8 @@ pub enum IpcCommand {
         #[serde(default)]
         no_compress: bool,
     },
+    /// Stop the local daemon and remove `daemon.json` WITHOUT closing the channel on the Hub (`orbinvexa down --leave`).
+    ShutdownLeave,
 }
 
 /// Response returned by the daemon over local Loopback IPC.
