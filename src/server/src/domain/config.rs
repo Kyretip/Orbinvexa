@@ -114,6 +114,17 @@ pub struct HubFileConfig {
     pub max_concurrent_kdf: Option<usize>,
 }
 
+impl Drop for HubFileConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut t) = self.host_master_token {
+            t.zeroize();
+        }
+        if let Some(ref mut p) = self.hub_password {
+            p.zeroize();
+        }
+    }
+}
+
 /// Wrapper allowing a unified `orbin.yaml` file to place Hub settings either under `hub:` or at top level.
 #[derive(Debug, Default, Deserialize)]
 struct UnifiedYamlHubWrapper {
@@ -199,6 +210,17 @@ pub struct HubCliOverrides {
     pub evict_idle_under_pressure: Option<bool>,
     pub bulk_cap_mbps: Option<f64>,
     pub max_concurrent_kdf: Option<usize>,
+}
+
+impl Drop for HubCliOverrides {
+    fn drop(&mut self) {
+        if let Some(ref mut t) = self.host_master_token {
+            t.zeroize();
+        }
+        if let Some(ref mut p) = self.hub_password {
+            p.zeroize();
+        }
+    }
 }
 
 /// Active immutable snapshot of `orbinvexa-hub` configuration.
@@ -355,18 +377,18 @@ impl HubConfig {
     /// - `--local-open` explicitly disables both Host Auth and Hub Auth for trusted LAN use.
     pub fn from_layers(
         file: Option<HubFileConfig>,
-        overrides: HubCliOverrides,
+        mut overrides: HubCliOverrides,
         hasher: &dyn PasswordHasherPort,
     ) -> Result<Self, HubError> {
         let mut cfg = Self {
-            config_path: overrides.config_path,
+            config_path: overrides.config_path.take(),
             ..Self::default()
         };
         let mut raw_hub_password: Option<String> = None;
         let mut explicit_require_hub_auth: Option<bool> = None;
         let mut local_open = false;
 
-        if let Some(f) = file {
+        if let Some(mut f) = file {
             if let Some(v) = f.bind_ip {
                 cfg.bind_ip = v;
             }
@@ -382,13 +404,13 @@ impl HubConfig {
             if let Some(v) = f.require_host_auth {
                 cfg.require_host_auth = v;
             }
-            if let Some(v) = f.host_master_token {
+            if let Some(v) = f.host_master_token.take() {
                 cfg.host_master_token = Some(MasterToken::new(v)?);
             }
             if let Some(v) = f.require_hub_auth {
                 explicit_require_hub_auth = Some(v);
             }
-            if let Some(v) = f.hub_password {
+            if let Some(v) = f.hub_password.take() {
                 raw_hub_password = Some(v);
             }
             if let Some(v) = f.local_open {
@@ -406,12 +428,12 @@ impl HubConfig {
             if let Some(v) = f.rate_limit_ban_secs {
                 cfg.rate_limit_ban_secs = v;
             }
-            if let Some(v) = f.tls_cert_path
+            if let Some(v) = f.tls_cert_path.take()
                 && !v.as_os_str().is_empty()
             {
                 cfg.tls_cert_path = Some(v);
             }
-            if let Some(v) = f.tls_key_path
+            if let Some(v) = f.tls_key_path.take()
                 && !v.as_os_str().is_empty()
             {
                 cfg.tls_key_path = Some(v);
@@ -451,13 +473,13 @@ impl HubConfig {
         if let Some(v) = overrides.require_host_auth {
             cfg.require_host_auth = v;
         }
-        if let Some(v) = overrides.host_master_token {
+        if let Some(v) = overrides.host_master_token.take() {
             cfg.host_master_token = Some(MasterToken::new(v)?);
         }
         if let Some(v) = overrides.require_hub_auth {
             explicit_require_hub_auth = Some(v);
         }
-        if let Some(v) = overrides.hub_password {
+        if let Some(v) = overrides.hub_password.take() {
             raw_hub_password = Some(v);
         }
         if overrides.local_open {
@@ -475,12 +497,12 @@ impl HubConfig {
         if let Some(v) = overrides.rate_limit_ban_secs {
             cfg.rate_limit_ban_secs = v;
         }
-        if let Some(v) = overrides.tls_cert_path
+        if let Some(v) = overrides.tls_cert_path.take()
             && !v.as_os_str().is_empty()
         {
             cfg.tls_cert_path = Some(v);
         }
-        if let Some(v) = overrides.tls_key_path
+        if let Some(v) = overrides.tls_key_path.take()
             && !v.as_os_str().is_empty()
         {
             cfg.tls_key_path = Some(v);
@@ -526,11 +548,9 @@ impl HubConfig {
                         "require_hub_auth is true but hub_password is not set".to_string(),
                     ));
                 };
-                if pw.trim().is_empty() {
+                if let Err(err) = crypto::validate_password_strength(&pw) {
                     pw.zeroize();
-                    return Err(HubError::Config(
-                        "hub_password cannot be empty when require_hub_auth is true".to_string(),
-                    ));
+                    return Err(HubError::Config(format!("weak hub_password: {err}")));
                 }
                 let hash_res = hasher.hash_password(&pw);
                 pw.zeroize();

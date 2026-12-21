@@ -293,3 +293,74 @@ fn blake3_streaming_hasher_matches_oneshot_and_detects_corruption() {
         Err(CryptoError::InvalidHexDigest)
     ));
 }
+
+#[test]
+fn ed25519_identity_sign_verify_sas_password_strength_and_hardening() {
+    use crate::{
+        HANDSHAKE_INIT_V2_DOMAIN, IdentityKeyPair, IdentityPublicKey, MIN_PASSWORD_LEN,
+        derive_connection_sas, generate_strong_password, harden_process_memory,
+        validate_password_strength,
+    };
+
+    harden_process_memory();
+
+    let ctrl = IdentityKeyPair::generate();
+    let node = IdentityKeyPair::generate();
+    let other_node = IdentityKeyPair::generate();
+
+    // Ed25519 sign/verify + strict domain/tamper rejection
+    let msg = b"channel-01-ephemeral-binding";
+    let sig = ctrl.sign(HANDSHAKE_INIT_V2_DOMAIN, msg);
+    assert!(ctrl.verify(HANDSHAKE_INIT_V2_DOMAIN, msg, &sig).is_ok());
+    assert!(
+        ctrl.public_key()
+            .verify(HANDSHAKE_INIT_V2_DOMAIN, b"tampered-payload", &sig)
+            .is_err()
+    );
+    assert!(
+        ctrl.public_key()
+            .verify(b"wrong-domain", msg, &sig)
+            .is_err()
+    );
+    assert!(
+        node.public_key()
+            .verify(HANDSHAKE_INIT_V2_DOMAIN, msg, &sig)
+            .is_err()
+    );
+
+    // Hex round-trip + Debug redaction
+    let pk_hex = ctrl.public_key().to_hex();
+    assert_eq!(pk_hex.len(), 64);
+    assert_eq!(
+        IdentityPublicKey::from_hex(&pk_hex).expect("parse hex pk"),
+        ctrl.public_key()
+    );
+    assert!(format!("{ctrl:?}").contains("[REDACTED]"));
+
+    // Connection SAS: XXXX-XXXX-XXXX format, deterministic across sides, distinct across identities
+    let sas_a = derive_connection_sas("ch_alpha", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
+    let sas_b = derive_connection_sas("ch_alpha", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
+    let sas_other_node = derive_connection_sas(
+        "ch_alpha",
+        ctrl.public_key().as_bytes(),
+        other_node.public_key().as_bytes(),
+    );
+    let sas_other_ch = derive_connection_sas("ch_beta", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
+
+    assert_eq!(sas_a, sas_b);
+    assert_eq!(sas_a.len(), 14);
+    assert_eq!(&sas_a[4..5], "-");
+    assert_eq!(&sas_a[9..10], "-");
+    assert_ne!(sas_a, sas_other_node);
+    assert_ne!(sas_a, sas_other_ch);
+
+    // Password strength rules
+    assert!(matches!(
+        validate_password_strength("short11char"),
+        Err(CryptoError::WeakPassword { min_len: MIN_PASSWORD_LEN })
+    ));
+    assert!(validate_password_strength("            ").is_err());
+    let gen_pw = generate_strong_password();
+    assert!(gen_pw.len() >= 22);
+    assert!(validate_password_strength(&gen_pw).is_ok());
+}

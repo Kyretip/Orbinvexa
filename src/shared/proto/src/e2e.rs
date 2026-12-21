@@ -8,6 +8,44 @@ use std::fmt;
 
 use crate::error::ErrorCode;
 
+/// Fixed 64-byte serde helper for Ed25519 signatures (fixed tuple encoding = 64 raw bytes in bincode).
+mod serde_sig64 {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tup = serializer.serialize_tuple(64)?;
+        for b in bytes {
+            tup.serialize_element(b)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+        struct Sig64Visitor;
+        impl<'de> Visitor<'de> for Sig64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 64-byte Ed25519 signature")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 64];
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_tuple(64, Sig64Visitor)
+    }
+}
+
 /// Target shell interpreter for remote command execution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShellType {
@@ -132,6 +170,26 @@ pub enum E2eMsg {
         offset: u64,
         allow_compression: bool,
     },
+
+    /// Authenticated initiator handshake (Phase 11 Zero-Trust): Controller signs
+    /// `"orbinvexa-hs-init-v2" || channel_id || hub_pin_bytes || ephemeral_public_key`
+    /// with its Ed25519 identity key.
+    HandshakeInitV2 {
+        ephemeral_public_key: [u8; 32],
+        controller_public_key: [u8; 32],
+        #[serde(with = "serde_sig64")]
+        signature: [u8; 64],
+    },
+
+    /// Authenticated responder handshake (Phase 11 Zero-Trust): Node signs
+    /// `"orbinvexa-hs-ack-v2" || channel_id || hub_pin_bytes || init_eph_pk || resp_eph_pk || controller_pk`
+    /// with its Ed25519 identity key.
+    HandshakeAckV2 {
+        ephemeral_public_key: [u8; 32],
+        node_public_key: [u8; 32],
+        #[serde(with = "serde_sig64")]
+        signature: [u8; 64],
+    },
 }
 
 impl fmt::Debug for E2eMsg {
@@ -254,6 +312,18 @@ impl fmt::Debug for E2eMsg {
                 .debug_struct("FilePullInitV2")
                 .field("offset", offset)
                 .field("allow_compression", allow_compression)
+                .finish(),
+            Self::HandshakeInitV2 { .. } => f
+                .debug_struct("HandshakeInitV2")
+                .field("ephemeral_public_key", &"[32 bytes]")
+                .field("controller_public_key", &"[32 bytes]")
+                .field("signature", &"[64 bytes]")
+                .finish(),
+            Self::HandshakeAckV2 { .. } => f
+                .debug_struct("HandshakeAckV2")
+                .field("ephemeral_public_key", &"[32 bytes]")
+                .field("node_public_key", &"[32 bytes]")
+                .field("signature", &"[64 bytes]")
                 .finish(),
         }
     }
