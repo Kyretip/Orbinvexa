@@ -522,9 +522,11 @@ pub async fn execute_via_daemon(
             // Match stateless pull/push output format cleanly.
             Ok(AgentJsonOutput::success(
                 format!(
-                    "path={} bytes_transferred={} total={} resumed_from={} blake3={} verified={}",
+                    "path={} bytes_transferred={} wire_bytes={} compressed={} total={} resumed_from={} blake3={} verified={}",
                     report.path,
                     report.bytes_transferred,
+                    report.wire_bytes_transferred,
+                    report.compression_used,
                     report.total_bytes,
                     report.resumed_from,
                     report.blake3_hex,

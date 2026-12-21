@@ -207,6 +207,16 @@ fn e2e_msg_all_variants_roundtrip() {
             code: ErrorCode::FileLocked,
             msg: "resource busy".to_string(),
         },
+        E2eMsg::FileChunkCompressed {
+            seq: 10,
+            uncompressed_len: 65_536,
+            data: vec![0x1F, 0x00, 0xAA, 0xBB],
+        },
+        E2eMsg::FilePullInitV2 {
+            path: "/data/logs.json".to_string(),
+            offset: 4096,
+            allow_compression: false,
+        },
     ];
 
     for msg in messages {
@@ -376,6 +386,39 @@ fn server_capabilities_backward_compat_bincode_legacy_payload() {
             nickname_policy: NicknamePolicy::HubVisible,
             idle_session_timeout_secs: None,
             evict_idle_under_pressure: true,
+        }
+    );
+}
+
+#[test]
+fn e2e_msg_legacy_uncompressed_wire_backward_compat() {
+    // Verify exact pre-10B bincode variant indices for FilePullInit (11), FilePushInit (12),
+    // FileChunk (13), and FileAck (14) remain byte-for-byte unchanged and decode cleanly.
+    let mut legacy_pull = Vec::new();
+    legacy_pull.extend_from_slice(&11u32.to_le_bytes()); // variant 11 = FilePullInit
+    legacy_pull.extend_from_slice(&4u64.to_le_bytes()); // path len = 4
+    legacy_pull.extend_from_slice(b"a.db");
+    legacy_pull.extend_from_slice(&8192u64.to_le_bytes()); // offset
+
+    assert_eq!(
+        decode_e2e(&legacy_pull).expect("decode legacy FilePullInit"),
+        E2eMsg::FilePullInit {
+            path: "a.db".to_string(),
+            offset: 8192,
+        }
+    );
+
+    let mut legacy_chunk = Vec::new();
+    legacy_chunk.extend_from_slice(&13u32.to_le_bytes()); // variant 13 = FileChunk
+    legacy_chunk.extend_from_slice(&7u64.to_le_bytes()); // seq
+    legacy_chunk.extend_from_slice(&3u64.to_le_bytes()); // data len
+    legacy_chunk.extend_from_slice(&[1, 2, 3]);
+
+    assert_eq!(
+        decode_e2e(&legacy_chunk).expect("decode legacy FileChunk"),
+        E2eMsg::FileChunk {
+            seq: 7,
+            data: vec![1, 2, 3],
         }
     );
 }

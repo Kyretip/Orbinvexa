@@ -18,7 +18,9 @@ use crate::domain::{
 use crate::error::ClientError;
 use crate::ports::TransportPort;
 use crate::session::E2eStreamSession;
-use crate::transfer::{pull_file_over_session, push_file_over_session};
+use crate::transfer::{
+    TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+};
 
 /// Exact security notice printed to `stderr` when connecting to a `hub_visible` Hub.
 pub const HUB_VISIBLE_SECURITY_NOTICE: &str =
@@ -690,31 +692,32 @@ impl OrbinvexaClient {
     }
 
     /// Downloads a remote file from `target` on an isolated QUIC `FileTransfer` stream
-    /// with resume and `BLAKE3` verification.
+    /// with resume, automatic adaptive LZ4 compression, and `BLAKE3` verification.
     pub async fn pull(
         &self,
         target: PeerId,
         remote_path: String,
         local_path: &Path,
     ) -> Result<TransferReport, ClientError> {
-        let stream = self
-            .transport
-            .open_relay_stream(target, StreamType::FileTransfer)
-            .await?;
-        let mut session =
-            E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
-        let result = pull_file_over_session(&mut session, remote_path, local_path).await;
-        session.shutdown().await;
-        result
+        self.pull_with_options(
+            target,
+            remote_path,
+            local_path,
+            TransferOptions {
+                chunk_size: self.chunk_size,
+                allow_compression: true,
+            },
+        )
+        .await
     }
 
-    /// Uploads a local file to `target` on an isolated QUIC `FileTransfer` stream
-    /// with resume and `BLAKE3` verification.
-    pub async fn push(
+    /// Downloads a remote file with explicit [`TransferOptions`] (e.g. `--no-compress`).
+    pub async fn pull_with_options(
         &self,
         target: PeerId,
-        local_path: &Path,
         remote_path: String,
+        local_path: &Path,
+        options: TransferOptions,
     ) -> Result<TransferReport, ClientError> {
         let stream = self
             .transport
@@ -723,7 +726,49 @@ impl OrbinvexaClient {
         let mut session =
             E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
         let result =
-            push_file_over_session(&mut session, local_path, remote_path, self.chunk_size).await;
+            pull_file_over_session_with_options(&mut session, remote_path, local_path, options)
+                .await;
+        session.shutdown().await;
+        result
+    }
+
+    /// Uploads a local file to `target` on an isolated QUIC `FileTransfer` stream
+    /// with resume, automatic adaptive LZ4 compression, and `BLAKE3` verification.
+    pub async fn push(
+        &self,
+        target: PeerId,
+        local_path: &Path,
+        remote_path: String,
+    ) -> Result<TransferReport, ClientError> {
+        self.push_with_options(
+            target,
+            local_path,
+            remote_path,
+            TransferOptions {
+                chunk_size: self.chunk_size,
+                allow_compression: true,
+            },
+        )
+        .await
+    }
+
+    /// Uploads a local file with explicit [`TransferOptions`] (e.g. `--no-compress`).
+    pub async fn push_with_options(
+        &self,
+        target: PeerId,
+        local_path: &Path,
+        remote_path: String,
+        options: TransferOptions,
+    ) -> Result<TransferReport, ClientError> {
+        let stream = self
+            .transport
+            .open_relay_stream(target, StreamType::FileTransfer)
+            .await?;
+        let mut session =
+            E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
+        let result =
+            push_file_over_session_with_options(&mut session, local_path, remote_path, options)
+                .await;
         session.shutdown().await;
         result
     }

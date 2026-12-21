@@ -1069,6 +1069,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             local_path: push_src.clone(),
             remote_path: push_dst.to_string_lossy().into_owned(),
             chunk_size: Some(65_536),
+            no_compress: false,
         },
     )
     .await
@@ -1090,6 +1091,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             wait_secs: 5,
             remote_path: push_dst.to_string_lossy().into_owned(),
             local_path: pull_dst.clone(),
+            no_compress: false,
         },
     )
     .await
@@ -1336,4 +1338,513 @@ fn server_capabilities_and_status_serde_backward_compat() {
         serde_json::from_str(legacy_report_json).expect("legacy DaemonStatusReport JSON");
     assert_eq!(report.idle_session_timeout_secs, None);
     assert!(report.evict_idle_under_pressure);
+}
+
+#[tokio::test]
+async fn lz4_compressible_large_file_push_and_pull_reduces_wire_bytes_with_blake3() {
+    use crate::transfer::{
+        TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+    };
+
+    let dir = temp_test_dir("lz4_compressible");
+    let src_path = dir.join("telemetry.json");
+    let remote_path = dir.join("remote_telemetry.json");
+    let pulled_path = dir.join("pulled_telemetry.json");
+
+    // 320 KiB (>= 64 KiB) highly compressible JSON log payload
+    let line = br#"{"level":"info","service":"orbinvexa-node","msg":"heartbeat ok","status":200,"region":"eu-central"}\n"#;
+    let mut payload = Vec::with_capacity(320 * 1024);
+    while payload.len() < 320 * 1024 {
+        payload.extend_from_slice(line);
+    }
+    fs::write(&src_path, &payload).expect("write compressible src");
+
+    // 1. PUSH with automatic LZ4
+    let (host_s, node_s) = duplex_pair();
+    let node_task = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, node_s)
+            .await
+            .expect("accept push");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("serve push");
+    });
+    let mut host_sess =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, host_s)
+            .await
+            .expect("connect push");
+    let push_rep = push_file_over_session_with_options(
+        &mut host_sess,
+        &src_path,
+        remote_path.to_string_lossy().into_owned(),
+        TransferOptions::default(),
+    )
+    .await
+    .expect("push compressible");
+    node_task.await.expect("node push task");
+
+    assert!(push_rep.verified);
+    assert!(push_rep.compression_used, "LZ4 must engage on >=64 KiB compressible file");
+    assert_eq!(push_rep.bytes_transferred, payload.len() as u64);
+    assert!(
+        push_rep.wire_bytes_transferred < push_rep.bytes_transferred / 4,
+        "expected strong LZ4 reduction (wire={} vs raw={})",
+        push_rep.wire_bytes_transferred,
+        push_rep.bytes_transferred
+    );
+    assert_eq!(fs::read(&remote_path).expect("read remote"), payload);
+
+    // 2. PULL with automatic LZ4
+    let (host_s2, node_s2) = duplex_pair();
+    let node_task2 = tokio::spawn(async move {
+        let mut s =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, node_s2)
+                .await
+                .expect("accept pull");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("serve pull");
+    });
+    let mut host_sess2 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, host_s2)
+            .await
+            .expect("connect pull");
+    let pull_rep = pull_file_over_session_with_options(
+        &mut host_sess2,
+        remote_path.to_string_lossy().into_owned(),
+        &pulled_path,
+        TransferOptions::default(),
+    )
+    .await
+    .expect("pull compressible");
+    node_task2.await.expect("node pull task");
+
+    assert!(pull_rep.verified);
+    assert!(pull_rep.compression_used, "LZ4 must engage on pull as well");
+    assert_eq!(pull_rep.bytes_transferred, payload.len() as u64);
+    assert!(pull_rep.wire_bytes_transferred < pull_rep.bytes_transferred / 4);
+    assert_eq!(pull_rep.blake3_hex, push_rep.blake3_hex);
+    assert_eq!(fs::read(&pulled_path).expect("read pulled"), payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lz4_incompressible_high_entropy_file_triggers_adaptive_skip() {
+    use crate::transfer::{
+        TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+    };
+    use rand_core::{OsRng, RngCore};
+
+    let dir = temp_test_dir("lz4_adaptive_skip");
+    let src_path = dir.join("archive.bin");
+    let remote_path = dir.join("remote_archive.bin");
+    let pulled_path = dir.join("pulled_archive.bin");
+
+    // 200 KiB (>= 64 KiB) pure cryptographic random bytes (simulates .zip / .mp4 / encrypted archive)
+    let mut payload = vec![0u8; 200 * 1024];
+    OsRng.fill_bytes(&mut payload);
+    fs::write(&src_path, &payload).expect("write random src");
+
+    // PUSH: Adaptive Skip must detect <10% savings on first chunk and stay raw (zero expansion).
+    let (host_s, node_s) = duplex_pair();
+    let node_task = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, node_s)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, 64 * 1024)
+            .await
+            .expect("serve");
+    });
+    let mut host_sess =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, host_s)
+            .await
+            .expect("connect");
+    let push_rep = push_file_over_session_with_options(
+        &mut host_sess,
+        &src_path,
+        remote_path.to_string_lossy().into_owned(),
+        TransferOptions {
+            chunk_size: 64 * 1024,
+            allow_compression: true,
+        },
+    )
+    .await
+    .expect("push random");
+    node_task.await.expect("node task");
+
+    assert!(push_rep.verified);
+    assert!(!push_rep.compression_used, "Adaptive Skip must disable LZ4 on high-entropy data");
+    assert_eq!(push_rep.wire_bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(&remote_path).expect("remote"), payload);
+
+    // PULL: Adaptive Skip must also engage on Node sender.
+    let (host_s2, node_s2) = duplex_pair();
+    let node_task2 = tokio::spawn(async move {
+        let mut s =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, node_s2)
+                .await
+                .expect("accept");
+        handle_incoming_transfer(&mut s, 64 * 1024)
+            .await
+            .expect("serve");
+    });
+    let mut host_sess2 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, host_s2)
+            .await
+            .expect("connect");
+    let pull_rep = pull_file_over_session_with_options(
+        &mut host_sess2,
+        remote_path.to_string_lossy().into_owned(),
+        &pulled_path,
+        TransferOptions::default(),
+    )
+    .await
+    .expect("pull random");
+    node_task2.await.expect("node task 2");
+
+    assert!(pull_rep.verified);
+    assert!(!pull_rep.compression_used);
+    assert_eq!(pull_rep.wire_bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(&pulled_path).expect("pulled"), payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lz4_disabled_for_small_files_under_64kib_and_no_compress_flag() {
+    use crate::transfer::{
+        TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+    };
+
+    let dir = temp_test_dir("lz4_small_and_nocompress");
+
+    // Part A: Small (< 64 KiB) highly compressible file -> must stay raw even when allow_compression=true
+    let small_src = dir.join("small.txt");
+    let small_dst = dir.join("small_remote.txt");
+    let small_data = vec![b'A'; 32 * 1024]; // 32 KiB < 64 KiB threshold
+    fs::write(&small_src, &small_data).expect("write small");
+
+    let (hs, ns) = duplex_pair();
+    let nt = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("serve");
+    });
+    let mut h_sess = E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs)
+        .await
+        .expect("connect");
+    let small_rep = push_file_over_session_with_options(
+        &mut h_sess,
+        &small_src,
+        small_dst.to_string_lossy().into_owned(),
+        TransferOptions::default(),
+    )
+    .await
+    .expect("push small");
+    nt.await.expect("nt");
+
+    assert!(small_rep.verified);
+    assert!(!small_rep.compression_used, "< 64 KiB file must bypass LZ4");
+    assert_eq!(small_rep.wire_bytes_transferred, small_data.len() as u64);
+
+    // Part B: Large (>= 64 KiB) compressible file with --no-compress (`allow_compression = false`)
+    let big_src = dir.join("big.log");
+    let big_dst = dir.join("big_remote.log");
+    let big_pulled = dir.join("big_pulled.log");
+    let big_data = vec![b'Z'; 128 * 1024];
+    fs::write(&big_src, &big_data).expect("write big");
+
+    let (hs2, ns2) = duplex_pair();
+    let nt2 = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns2)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("serve");
+    });
+    let mut h_sess2 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs2)
+            .await
+            .expect("connect");
+    let no_comp_push = push_file_over_session_with_options(
+        &mut h_sess2,
+        &big_src,
+        big_dst.to_string_lossy().into_owned(),
+        TransferOptions {
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            allow_compression: false,
+        },
+    )
+    .await
+    .expect("push no-compress");
+    nt2.await.expect("nt2");
+    assert!(no_comp_push.verified);
+    assert!(!no_comp_push.compression_used);
+    assert_eq!(no_comp_push.wire_bytes_transferred, big_data.len() as u64);
+
+    // Pull with --no-compress (`allow_compression = false`) sends FilePullInitV2 and stays raw
+    let (hs3, ns3) = duplex_pair();
+    let nt3 = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns3)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("serve");
+    });
+    let mut h_sess3 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs3)
+            .await
+            .expect("connect");
+    let no_comp_pull = pull_file_over_session_with_options(
+        &mut h_sess3,
+        big_dst.to_string_lossy().into_owned(),
+        &big_pulled,
+        TransferOptions {
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            allow_compression: false,
+        },
+    )
+    .await
+    .expect("pull no-compress");
+    nt3.await.expect("nt3");
+    assert!(no_comp_pull.verified);
+    assert!(!no_comp_pull.compression_used);
+    assert_eq!(no_comp_pull.wire_bytes_transferred, big_data.len() as u64);
+    assert_eq!(fs::read(&big_pulled).expect("read pulled"), big_data);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lz4_resumable_transfer_with_offset_preserves_integrity() {
+    use crate::transfer::{
+        TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
+    };
+
+    let dir = temp_test_dir("lz4_resume");
+    let src_path = dir.join("full.log");
+    let remote_path = dir.join("remote_partial.log");
+    let pull_partial_path = dir.join("local_partial.log");
+
+    // 400 KiB compressible payload with distinct sequence markers across offsets
+    let mut payload = Vec::with_capacity(400 * 1024);
+    for i in 0u32..4096 {
+        let line = format!("entry={i:05} status=OK payload=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        payload.extend_from_slice(line.as_bytes());
+    }
+    fs::write(&src_path, &payload).expect("write full");
+
+    // Pre-seed non-chunk-aligned partial destination (100_000 bytes) for PUSH resume
+    let resume_offset = 100_000usize;
+    fs::write(&remote_path, &payload[..resume_offset]).expect("write partial remote");
+
+    let (hs, ns) = duplex_pair();
+    let nt = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, 64 * 1024)
+            .await
+            .expect("serve");
+    });
+    let mut h_sess = E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs)
+        .await
+        .expect("connect");
+    let push_rep = push_file_over_session_with_options(
+        &mut h_sess,
+        &src_path,
+        remote_path.to_string_lossy().into_owned(),
+        TransferOptions {
+            chunk_size: 64 * 1024,
+            allow_compression: true,
+        },
+    )
+    .await
+    .expect("resumed compressed push");
+    nt.await.expect("nt");
+
+    assert!(push_rep.verified);
+    assert!(push_rep.compression_used);
+    assert_eq!(push_rep.resumed_from, resume_offset as u64);
+    assert_eq!(push_rep.bytes_transferred, (payload.len() - resume_offset) as u64);
+    assert!(push_rep.wire_bytes_transferred < push_rep.bytes_transferred / 2);
+    assert_eq!(fs::read(&remote_path).expect("remote full"), payload);
+
+    // Pre-seed partial local file (150_000 bytes) for PULL resume with LZ4 active
+    let pull_offset = 150_000usize;
+    fs::write(&pull_partial_path, &payload[..pull_offset]).expect("write partial local");
+
+    let (hs2, ns2) = duplex_pair();
+    let nt2 = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns2)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, 64 * 1024)
+            .await
+            .expect("serve");
+    });
+    let mut h_sess2 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs2)
+            .await
+            .expect("connect");
+    let pull_rep = pull_file_over_session_with_options(
+        &mut h_sess2,
+        remote_path.to_string_lossy().into_owned(),
+        &pull_partial_path,
+        TransferOptions::default(),
+    )
+    .await
+    .expect("resumed compressed pull");
+    nt2.await.expect("nt2");
+
+    assert!(pull_rep.verified);
+    assert!(pull_rep.compression_used);
+    assert_eq!(pull_rep.resumed_from, pull_offset as u64);
+    assert_eq!(pull_rep.bytes_transferred, (payload.len() - pull_offset) as u64);
+    assert!(pull_rep.wire_bytes_transferred < pull_rep.bytes_transferred / 2);
+    assert_eq!(fs::read(&pull_partial_path).expect("pulled full"), payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn zip_bomb_malicious_compressed_chunk_rejected_without_disk_bloat() {
+    use crate::transfer::{MAX_TRANSFER_CHUNK_BYTES, pull_file_over_session};
+
+    let dir = temp_test_dir("zip_bomb_guard");
+
+    // Case 1: Malicious sender declares total_size = 4096, then sends a valid LZ4 block of 128 KiB zeros
+    // claiming uncompressed_len = 131_072 (> remaining total_size = 4096) on Node PUSH receiver.
+    let target_1 = dir.join("bomb_push_1.bin");
+    let bomb_zeros = vec![0u8; 128 * 1024];
+    let bomb_compressed = lz4_flex::block::compress(&bomb_zeros);
+    assert!(bomb_compressed.len() < 1024, "128 KiB zeros compresses to < 1 KiB");
+
+    let (hs1, ns1) = duplex_pair();
+    let node_task1 = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns1)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("node handles bomb cleanly");
+    });
+    let mut attacker1 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs1)
+            .await
+            .expect("connect");
+    attacker1
+        .send_msg(&E2eMsg::FilePushInit {
+            path: target_1.to_string_lossy().into_owned(),
+            total_size: 4096,
+            blake3_hash: [0u8; 32],
+        })
+        .await
+        .expect("send init");
+    let _ack = attacker1.recv_msg().await.expect("recv ack");
+    attacker1
+        .send_msg(&E2eMsg::FileChunkCompressed {
+            seq: 0,
+            uncompressed_len: bomb_zeros.len() as u32,
+            data: bomb_compressed.clone(),
+        })
+        .await
+        .expect("send bomb");
+    match attacker1.recv_msg().await.expect("recv error") {
+        Some(E2eMsg::Error {
+            code: ErrorCode::PayloadTooLarge,
+            ..
+        }) => {}
+        other => panic!("expected PayloadTooLarge error for zip-bomb, got {other:?}"),
+    }
+    node_task1.await.expect("node task 1");
+    let disk_len_1 = fs::metadata(&target_1).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(disk_len_1, 0, "zip-bomb must not write any bytes to disk");
+
+    // Case 2: Malicious sender lies about uncompressed_len (claims 4096 <= total_size,
+    // but LZ4 block actually expands to 128 KiB) -> lz4_flex::block::decompress OutputTooSmall catches it!
+    let target_2 = dir.join("bomb_pull_2.bin");
+    let (hs2, ns2) = duplex_pair();
+    let fake_node = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns2)
+            .await
+            .expect("accept");
+        let _init = s.recv_msg().await.expect("recv pull init");
+        s.send_msg(&E2eMsg::FilePushInit {
+            path: "remote_bomb.bin".to_string(),
+            total_size: 4096,
+            blake3_hash: [0u8; 32],
+        })
+        .await
+        .expect("send manifest");
+        let _ack = s.recv_msg().await.expect("recv ack");
+        // Lies: says uncompressed_len = 4096, actual compressed stream expands to 128 KiB!
+        s.send_msg(&E2eMsg::FileChunkCompressed {
+            seq: 0,
+            uncompressed_len: 4096,
+            data: bomb_compressed,
+        })
+        .await
+        .expect("send deceptive bomb");
+    });
+    let mut victim =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs2)
+            .await
+            .expect("connect");
+    let err = pull_file_over_session(&mut victim, "remote_bomb.bin".to_string(), &target_2)
+        .await
+        .expect_err("pull victim must reject deceptive zip-bomb");
+    assert_eq!(err.error_code(), ErrorCode::PayloadTooLarge);
+    fake_node.await.expect("fake node");
+    let disk_len_2 = fs::metadata(&target_2).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(disk_len_2, 0, "deceptive zip-bomb must not bloat disk");
+
+    // Case 3: Malicious chunk claiming uncompressed_len > MAX_TRANSFER_CHUNK_BYTES (4 MiB)
+    let target_3 = dir.join("bomb_push_3.bin");
+    let (hs3, ns3) = duplex_pair();
+    let node_task3 = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns3)
+            .await
+            .expect("accept");
+        handle_incoming_transfer(&mut s, DEFAULT_TRANSFER_CHUNK_SIZE)
+            .await
+            .expect("node handles oversized declared len");
+    });
+    let mut attacker3 =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs3)
+            .await
+            .expect("connect");
+    attacker3
+        .send_msg(&E2eMsg::FilePushInit {
+            path: target_3.to_string_lossy().into_owned(),
+            total_size: (MAX_TRANSFER_CHUNK_BYTES as u64) * 4,
+            blake3_hash: [0u8; 32],
+        })
+        .await
+        .expect("init");
+    let _ack3 = attacker3.recv_msg().await.expect("ack");
+    attacker3
+        .send_msg(&E2eMsg::FileChunkCompressed {
+            seq: 0,
+            uncompressed_len: (MAX_TRANSFER_CHUNK_BYTES as u32) + 1,
+            data: vec![0u8; 16],
+        })
+        .await
+        .expect("send oversized declared len");
+    match attacker3.recv_msg().await.expect("recv err") {
+        Some(E2eMsg::Error {
+            code: ErrorCode::PayloadTooLarge,
+            ..
+        }) => {}
+        other => panic!("expected PayloadTooLarge for >MAX_TRANSFER_CHUNK_BYTES, got {other:?}"),
+    }
+    node_task3.await.expect("node task 3");
+
+    let _ = fs::remove_dir_all(&dir);
 }
