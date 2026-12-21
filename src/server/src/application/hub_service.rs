@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::application::PressureController;
 use crate::domain::{
@@ -24,6 +24,14 @@ use crate::domain::{
 };
 use crate::error::HubError;
 use crate::ports::{PeerControlSink, RateLimitDecision, RateLimiterPort, RelayEndpointPort};
+
+/// Uniform external error message returned on auth / channel-join credential failures
+/// to eliminate channel-existence and missing-vs-invalid password oracles.
+pub const INVALID_CREDENTIALS_MSG: &str = "invalid credentials";
+
+/// Fallback valid Argon2id PHC string if a custom test hasher fails during startup dummy init.
+const FALLBACK_DUMMY_PHC: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// Default timeout waiting for an `Argon2id` KDF semaphore permit before returning `ServerBusy`.
 pub const DEFAULT_KDF_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -56,6 +64,7 @@ pub struct HubService {
     kdf_semaphore: ArcSwap<Semaphore>,
     kdf_acquire_timeout: Duration,
     pressure_evict_min_idle: Duration,
+    dummy_phc: Zeroizing<String>,
     next_peer_id: AtomicU32,
     peers: DashMap<PeerId, PeerEntry>,
     channels: DashMap<ChannelId, Channel>,
@@ -74,6 +83,11 @@ impl HubService {
             snap.bulk_cap_mbps,
         ));
         let kdf_permits = snap.max_concurrent_kdf.max(1);
+        let dummy_phc = Zeroizing::new(
+            hasher
+                .hash_password("orbinvexa-dummy-timing-equalizer-2026")
+                .unwrap_or_else(|_| FALLBACK_DUMMY_PHC.to_string()),
+        );
         Self {
             config,
             hasher,
@@ -82,6 +96,7 @@ impl HubService {
             kdf_semaphore: ArcSwap::from_pointee(Semaphore::new(kdf_permits)),
             kdf_acquire_timeout: DEFAULT_KDF_ACQUIRE_TIMEOUT,
             pressure_evict_min_idle: DEFAULT_PRESSURE_EVICT_MIN_IDLE,
+            dummy_phc,
             // PeerId(0) is reserved for PeerId::HUB
             next_peer_id: AtomicU32::new(1),
             peers: DashMap::new(),
@@ -447,12 +462,11 @@ impl HubService {
             })?;
 
         let file_cfg = HubFileConfig::load_from_path(&path)?;
+        let mut reload_overrides = HubCliOverrides::default();
+        reload_overrides.config_path = Some(path.clone());
         let reloaded = HubConfig::from_layers(
             Some(file_cfg),
-            HubCliOverrides {
-                config_path: Some(path.clone()),
-                ..HubCliOverrides::default()
-            },
+            reload_overrides,
             self.hasher.as_ref(),
         )?;
 
@@ -643,6 +657,25 @@ impl HubService {
         }
     }
 
+    /// Runs a constant-work dummy `Argon2id` verification through `kdf_semaphore` + `spawn_blocking`
+    /// to equalize response latency between non-existent channels, missing passwords, and invalid passwords.
+    async fn run_dummy_kdf(&self, candidate: Option<&str>) -> Result<(), ControlMsg> {
+        let kdf_permit = self.acquire_kdf_permit().await?;
+        let candidate_owned = Zeroizing::new(
+            candidate
+                .unwrap_or("orbinvexa-dummy-candidate-input")
+                .to_string(),
+        );
+        let dummy_phc = Zeroizing::new((*self.dummy_phc).clone());
+        let hasher = Arc::clone(&self.hasher);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = kdf_permit;
+            let _ = hasher.verify_password(&candidate_owned, &dummy_phc);
+        })
+        .await;
+        Ok(())
+    }
+
     async fn handle_auth(
         &self,
         peer_id: PeerId,
@@ -661,7 +694,10 @@ impl HubService {
                 .unwrap_or(false);
 
             if !already_hub_authed {
-                let Some(phc) = cfg.hub_password_hash.as_ref().map(|h| h.as_phc().to_string())
+                let Some(phc) = cfg
+                    .hub_password_hash
+                    .as_ref()
+                    .map(|h| Zeroizing::new(h.as_phc().to_string()))
                 else {
                     return (
                         Some(ControlMsg::Error {
@@ -673,6 +709,9 @@ impl HubService {
                 };
 
                 let Some(candidate) = hub_password else {
+                    if let Err(busy_msg) = self.run_dummy_kdf(None).await {
+                        return (Some(busy_msg), RateLimitDecision::Allow);
+                    }
                     let penalty = self.rate_limiter.record_auth_failure(remote_ip);
                     if matches!(penalty, RateLimitDecision::Drop) {
                         return (None, RateLimitDecision::Drop);
@@ -681,7 +720,7 @@ impl HubService {
                         Some(ControlMsg::AuthResponse {
                             authenticated: false,
                             peer_id: None,
-                            reason: Some("hub access password required".to_string()),
+                            reason: Some(INVALID_CREDENTIALS_MSG.to_string()),
                         }),
                         penalty,
                     );
@@ -692,14 +731,11 @@ impl HubService {
                     Err(busy_msg) => return (Some(busy_msg), RateLimitDecision::Allow),
                 };
 
-                let candidate_owned = candidate.to_string();
+                let candidate_owned = Zeroizing::new(candidate.to_string());
                 let hasher = Arc::clone(&self.hasher);
                 let verify_res = tokio::task::spawn_blocking(move || {
                     let _permit = kdf_permit;
-                    let mut pw_buf = candidate_owned;
-                    let res = hasher.verify_password(&pw_buf, &phc);
-                    pw_buf.zeroize();
-                    res
+                    hasher.verify_password(&candidate_owned, &phc)
                 })
                 .await;
 
@@ -713,7 +749,7 @@ impl HubService {
                         Some(ControlMsg::AuthResponse {
                             authenticated: false,
                             peer_id: None,
-                            reason: Some("invalid hub access password".to_string()),
+                            reason: Some(INVALID_CREDENTIALS_MSG.to_string()),
                         }),
                         penalty,
                     );
@@ -779,7 +815,7 @@ impl HubService {
                 Some(ControlMsg::AuthResponse {
                     authenticated: false,
                     peer_id: None,
-                    reason: Some("invalid host master token".to_string()),
+                    reason: Some(INVALID_CREDENTIALS_MSG.to_string()),
                 }),
                 penalty,
             )
@@ -845,19 +881,22 @@ impl HubService {
         };
 
         let password_hash = if let Some(pw) = password {
+            if let Err(err) = crypto::validate_password_strength(pw) {
+                return ControlMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    msg: format!("weak channel password: {err}"),
+                };
+            }
             let kdf_permit = match self.acquire_kdf_permit().await {
                 Ok(p) => p,
                 Err(busy_msg) => return busy_msg,
             };
 
-            let pw_owned = pw.to_string();
+            let pw_owned = Zeroizing::new(pw.to_string());
             let hasher = Arc::clone(&self.hasher);
             let hash_res = tokio::task::spawn_blocking(move || {
                 let _permit = kdf_permit;
-                let mut pw_buf = pw_owned;
-                let res = hasher.hash_password(&pw_buf);
-                pw_buf.zeroize();
-                res
+                hasher.hash_password(&pw_owned)
             })
             .await;
 
@@ -972,29 +1011,44 @@ impl HubService {
             }
         };
 
-        let stored_hash: Option<String> = match self.channels.get(&channel_id) {
-            Some(ch) => ch.password_hash.as_ref().map(|h| h.as_phc().to_string()),
+        let stored_hash: Option<Zeroizing<String>> = match self.channels.get(&channel_id) {
+            Some(ch) => ch
+                .password_hash
+                .as_ref()
+                .map(|h| Zeroizing::new(h.as_phc().to_string())),
             None => {
-                return (
-                    Some(ControlMsg::Error {
-                        code: ErrorCode::ChannelNotFound,
-                        msg: format!("channel '{channel_id}' not found"),
-                    }),
-                    RateLimitDecision::Allow,
-                );
-            }
-        };
-
-        if let Some(phc) = stored_hash {
-            let Some(candidate) = password else {
+                // Anti-oracle timing equalization: execute dummy Argon2id through the KDF semaphore
+                // and return the exact same error code & reason as an invalid channel password.
+                if let Err(busy_msg) = self.run_dummy_kdf(password).await {
+                    return (Some(busy_msg), RateLimitDecision::Allow);
+                }
                 let penalty = self.rate_limiter.record_auth_failure(remote_ip);
                 if matches!(penalty, RateLimitDecision::Drop) {
                     return (None, RateLimitDecision::Drop);
                 }
                 return (
                     Some(ControlMsg::Error {
-                        code: ErrorCode::InvalidPassword,
-                        msg: "channel password is required".to_string(),
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
+                    }),
+                    penalty,
+                );
+            }
+        };
+
+        if let Some(phc) = stored_hash {
+            let Some(candidate) = password else {
+                if let Err(busy_msg) = self.run_dummy_kdf(None).await {
+                    return (Some(busy_msg), RateLimitDecision::Allow);
+                }
+                let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                if matches!(penalty, RateLimitDecision::Drop) {
+                    return (None, RateLimitDecision::Drop);
+                }
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
                     }),
                     penalty,
                 );
@@ -1005,14 +1059,11 @@ impl HubService {
                 Err(busy_msg) => return (Some(busy_msg), RateLimitDecision::Allow),
             };
 
-            let candidate_owned = candidate.to_string();
+            let candidate_owned = Zeroizing::new(candidate.to_string());
             let hasher = Arc::clone(&self.hasher);
             let verify_res = tokio::task::spawn_blocking(move || {
                 let _permit = kdf_permit;
-                let mut pw_buf = candidate_owned;
-                let res = hasher.verify_password(&pw_buf, &phc);
-                pw_buf.zeroize();
-                res
+                hasher.verify_password(&candidate_owned, &phc)
             })
             .await;
 
@@ -1028,8 +1079,8 @@ impl HubService {
                 }
                 return (
                     Some(ControlMsg::Error {
-                        code: ErrorCode::InvalidPassword,
-                        msg: "invalid channel password".to_string(),
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
                     }),
                     penalty,
                 );

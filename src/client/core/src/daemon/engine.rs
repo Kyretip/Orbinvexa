@@ -4,6 +4,7 @@
 //! and multiplexes concurrent CLI requests across isolated QUIC + 1-RTT Double Ratchet
 //! streams with zero TLS/Argon2id/JoinChannel overhead and zero shared ratchet lock contention.
 
+use crypto::{IdentityKeyPair, IdentityPublicKey};
 use proto::{
     ControlMsg, E2eMsg, ErrorCode, FsEntry, InviteKey, NicknamePolicy, PeerId, PeerRole, PinKind,
     ShellType, StreamType,
@@ -32,8 +33,9 @@ use crate::domain::{
     TransferReport,
 };
 use crate::error::ClientError;
+use crate::identity_store::resolve_hub_pin_bytes;
 use crate::ports::TransportPort;
-use crate::session::E2eStreamSession;
+use crate::session::{E2eStreamSession, HandshakeContext};
 use crate::transfer::{
     TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
 };
@@ -68,6 +70,8 @@ struct TrackedNode {
     peer_id: PeerId,
     nickname: Option<String>,
     join_order: u64,
+    node_public_key: Option<IdentityPublicKey>,
+    sas: Option<String>,
 }
 
 #[derive(Default)]
@@ -90,6 +94,8 @@ struct DaemonShared {
     evict_idle_under_pressure: bool,
     local_nickname: Option<String>,
     default_chunk_size: usize,
+    controller_identity: Arc<IdentityKeyPair>,
+    hub_pin_bytes: [u8; 32],
     started_at_ms: u64,
     started_instant: Instant,
     invite_key: Option<Zeroizing<String>>,
@@ -274,11 +280,21 @@ async fn finish_daemon_startup(
     };
 
     let transport = Arc::clone(client.transport());
+    let controller_identity = config
+        .endpoint
+        .controller_identity
+        .clone()
+        .unwrap_or_else(|| Arc::new(IdentityKeyPair::generate()));
+    let hub_pin_bytes = resolve_hub_pin_bytes(
+        &config.endpoint.tls_pin,
+        transport.peer_cert_sha256_hex().as_deref(),
+    );
     let invite_key = build_daemon_invite_key(
         &config.endpoint,
         transport.as_ref(),
         &handle.channel_id,
         channel_pw_for_invite,
+        controller_identity.public_key(),
     );
 
     let (listener, ipc_addr) = match bind_loopback_listener().await {
@@ -311,6 +327,8 @@ async fn finish_daemon_startup(
                     peer_id,
                     nickname,
                     join_order: initial_reg.next_join_order,
+                    node_public_key: None,
+                    sas: None,
                 },
             );
         }
@@ -350,6 +368,8 @@ async fn finish_daemon_startup(
         evict_idle_under_pressure,
         local_nickname: config.endpoint.nickname,
         default_chunk_size: effective_chunk.max(DEFAULT_TRANSFER_CHUNK_SIZE.min(effective_chunk)),
+        controller_identity,
+        hub_pin_bytes,
         started_at_ms,
         started_instant: Instant::now(),
         invite_key,
@@ -373,6 +393,7 @@ fn build_daemon_invite_key(
     transport: &dyn TransportPort,
     channel_id: &str,
     channel_password: Option<String>,
+    controller_public_key: IdentityPublicKey,
 ) -> Option<Zeroizing<String>> {
     let (pin_kind, pin_hex) = match &endpoint.tls_pin {
         TlsPinMode::Sha256Fingerprint(fp) => (PinKind::Sha256, fp.clone()),
@@ -383,13 +404,14 @@ fn build_daemon_invite_key(
         .hub_password
         .as_ref()
         .map(|p| p.as_str().to_string());
-    let key = InviteKey::new(
+    let key = InviteKey::new_v2(
         endpoint.hub_addr.to_string(),
         pin_kind,
         pin_hex,
         channel_id,
         channel_password,
         hub_pw,
+        *controller_public_key.as_bytes(),
     )
     .ok()?;
     key.encode().ok()
@@ -427,6 +449,8 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
                                 peer_id: pid,
                                 nickname: visible_nick,
                                 join_order: order,
+                                node_public_key: None,
+                                sas: None,
                             });
                     }
                     shared.peer_notify.notify_waiters();
@@ -500,12 +524,7 @@ async fn query_blind_peer_profile(
     shared: &DaemonShared,
     target: PeerId,
 ) -> Result<Option<String>, ClientError> {
-    let stream = shared
-        .transport
-        .open_relay_stream(target, StreamType::Command)
-        .await?;
-    let mut session =
-        E2eStreamSession::connect_initiator(target, StreamType::Command, stream).await?;
+    let mut session = open_authenticated_stream_session(shared, target, StreamType::Command).await?;
     let local = shared.local_nickname.clone().unwrap_or_default();
     session
         .send_msg(&E2eMsg::PeerProfile { nickname: local })
@@ -680,6 +699,7 @@ async fn build_status_report(shared: &DaemonShared) -> DaemonStatusReport {
                 peer_id: n.peer_id.as_u32(),
                 nickname: n.nickname.clone(),
                 join_order: n.join_order,
+                sas: n.sas.clone(),
             })
             .collect()
     };
@@ -798,17 +818,62 @@ async fn resolve_target_peer(
     }
 }
 
-/// Opens a fresh isolated `StreamType::Command` QUIC stream + 1-RTT X25519 Double Ratchet session.
-/// Every concurrent request runs on its own stream with zero shared ratchet lock or nonce contention.
+/// Opens a fresh isolated QUIC stream with mutually authenticated Ed25519 `HandshakeInitV2`/`AckV2`,
+/// enforcing first-seen Node identity pinning per `PeerId` and recording the 48-bit Connection SAS.
+async fn open_authenticated_stream_session(
+    shared: &DaemonShared,
+    target: PeerId,
+    stream_type: StreamType,
+) -> Result<E2eStreamSession, ClientError> {
+    let pinned_node_key = {
+        let reg = shared.registry.read().await;
+        reg.nodes.get(&target).and_then(|n| n.node_public_key)
+    };
+    let ctx = HandshakeContext {
+        channel_id: shared.channel_id.clone(),
+        hub_pin_bytes: shared.hub_pin_bytes,
+    };
+    let stream = shared
+        .transport
+        .open_relay_stream(target, stream_type)
+        .await?;
+    let session = E2eStreamSession::connect_initiator_authenticated(
+        target,
+        stream_type,
+        stream,
+        &ctx,
+        &shared.controller_identity,
+        pinned_node_key,
+    )
+    .await?;
+
+    if let Some(node_pk) = session.remote_identity() {
+        let sas_opt = session.connection_sas().map(ToString::to_string);
+        let mut reg = shared.registry.write().await;
+        if let Some(node) = reg.nodes.get_mut(&target) {
+            if let Some(existing) = node.node_public_key
+                && !existing.ct_eq(&node_pk)
+            {
+                return Err(ClientError::PolicyViolation(format!(
+                    "possible Hub MITM detected: peer {target} changed Node Ed25519 identity key"
+                )));
+            }
+            node.node_public_key = Some(node_pk);
+            if sas_opt.is_some() {
+                node.sas = sas_opt;
+            }
+        }
+    }
+
+    Ok(session)
+}
+
+/// Opens a fresh isolated `StreamType::Command` QUIC stream + authenticated Double Ratchet session.
 async fn open_isolated_command_session(
     shared: &DaemonShared,
     target: PeerId,
 ) -> Result<E2eStreamSession, ClientError> {
-    let stream = shared
-        .transport
-        .open_relay_stream(target, StreamType::Command)
-        .await?;
-    E2eStreamSession::connect_initiator(target, StreamType::Command, stream).await
+    open_authenticated_stream_session(shared, target, StreamType::Command).await
 }
 
 async fn execute_mux_exec(
@@ -959,12 +1024,8 @@ async fn execute_mux_pull(
     no_compress: bool,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
-    let stream = shared
-        .transport
-        .open_relay_stream(target, StreamType::FileTransfer)
-        .await?;
     let mut session =
-        E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
+        open_authenticated_stream_session(shared, target, StreamType::FileTransfer).await?;
     let result = pull_file_over_session_with_options(
         &mut session,
         remote_path,
@@ -994,12 +1055,8 @@ async fn execute_mux_push(
     let effective_chunk = chunk_size
         .unwrap_or(shared.default_chunk_size)
         .max(1024);
-    let stream = shared
-        .transport
-        .open_relay_stream(target, StreamType::FileTransfer)
-        .await?;
     let mut session =
-        E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
+        open_authenticated_stream_session(shared, target, StreamType::FileTransfer).await?;
     let result = push_file_over_session_with_options(
         &mut session,
         local_path,

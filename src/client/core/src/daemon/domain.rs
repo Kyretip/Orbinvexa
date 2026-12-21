@@ -105,6 +105,9 @@ pub struct ConnectedNodeInfo {
     pub peer_id: u32,
     pub nickname: Option<String>,
     pub join_order: u64,
+    /// Human-verifiable 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`) once authenticated.
+    #[serde(default)]
+    pub sas: Option<String>,
 }
 
 /// Live status snapshot returned by `orbinvexa status` and `orbinvexa up`.
@@ -126,6 +129,14 @@ pub struct DaemonStatusReport {
     pub uptime_ms: u64,
     pub invite_key: Option<String>,
     pub nodes: Vec<ConnectedNodeInfo>,
+}
+
+impl Drop for DaemonStatusReport {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.invite_key {
+            key.zeroize();
+        }
+    }
 }
 
 /// Authenticated envelope sent over local `127.0.0.1:<port>` TCP IPC.

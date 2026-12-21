@@ -27,6 +27,7 @@ bincode = "1"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "zeroize"] }
 hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
@@ -46,6 +47,7 @@ clap = { version = "4", features = ["derive", "env"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
 
 [profile.release]
 strip = true

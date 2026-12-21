@@ -1,10 +1,12 @@
 //! Domain types and value objects for `orbinvexa-client-core`.
 
+use crypto::IdentityKeyPair;
 use proto::{NicknamePolicy, PeerId, PeerRole};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Default E2E file transfer chunk size (256 KiB).
@@ -42,14 +44,17 @@ pub struct HubEndpointConfig {
     pub tls_pin: TlsPinMode,
     pub auth_token: Option<Zeroizing<String>>,
     pub hub_password: Option<Zeroizing<String>>,
-    /// When true, immediately abort with `ErrorCode::PolicyViolation` if Hub advertises `hub_visible`.
+    /// When true (Phase 11 default), immediately abort with `ErrorCode::PolicyViolation` if Hub
+    /// advertises `hub_visible` (pass `--allow-hub-visible` or `strict_blind: false` to opt out).
     pub strict_blind: bool,
     /// Optional local peer nickname (sent to Hub ONLY under `hub_visible`; otherwise E2E-only).
     pub nickname: Option<String>,
+    /// Optional Controller Ed25519 identity keypair for Zero-Trust `HandshakeInitV2`.
+    pub controller_identity: Option<Arc<IdentityKeyPair>>,
 }
 
 impl HubEndpointConfig {
-    /// Creates a new `HubEndpointConfig`.
+    /// Creates a new `HubEndpointConfig` with Zero-Trust default `strict_blind = true`.
     pub fn new(
         hub_addr: SocketAddr,
         server_name: impl Into<String>,
@@ -62,8 +67,9 @@ impl HubEndpointConfig {
             tls_pin,
             auth_token: auth_token.map(Zeroizing::new),
             hub_password: None,
-            strict_blind: false,
+            strict_blind: true,
             nickname: None,
+            controller_identity: None,
         }
     }
 
@@ -73,7 +79,7 @@ impl HubEndpointConfig {
         self
     }
 
-    /// Enables or disables `--strict-blind` enforcement against `hub_visible` Hubs.
+    /// Enables or disables `strict_blind` enforcement against `hub_visible` Hubs.
     pub fn with_strict_blind(mut self, strict_blind: bool) -> Self {
         self.strict_blind = strict_blind;
         self
@@ -82,6 +88,12 @@ impl HubEndpointConfig {
     /// Attaches an optional local peer nickname (`--name`).
     pub fn with_nickname(mut self, nickname: Option<String>) -> Self {
         self.nickname = nickname.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Attaches an explicit Controller Ed25519 [`IdentityKeyPair`].
+    pub fn with_controller_identity(mut self, identity: Arc<IdentityKeyPair>) -> Self {
+        self.controller_identity = Some(identity);
         self
     }
 }

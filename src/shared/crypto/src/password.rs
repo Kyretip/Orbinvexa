@@ -3,8 +3,34 @@
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand_core::RngCore;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::CryptoError;
+
+/// Minimum required character length for Hub access passwords and channel passwords.
+pub const MIN_PASSWORD_LEN: usize = 12;
+
+/// Validates that a Hub or channel password is non-whitespace and at least [`MIN_PASSWORD_LEN`] characters.
+pub fn validate_password_strength(password: &str) -> Result<(), CryptoError> {
+    if password.trim().is_empty() || password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(CryptoError::WeakPassword {
+            min_len: MIN_PASSWORD_LEN,
+        });
+    }
+    Ok(())
+}
+
+/// Generates a cryptographically strong 22-character Base64url random password (128 bits of entropy).
+pub fn generate_strong_password() -> Zeroizing<String> {
+    let mut raw = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut raw);
+    let encoded = URL_SAFE_NO_PAD.encode(raw);
+    raw.zeroize();
+    Zeroizing::new(encoded)
+}
 
 /// Hexagonal port for password hashing and verification.
 pub trait PasswordHasherPort: Send + Sync {

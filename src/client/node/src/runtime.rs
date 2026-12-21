@@ -1,13 +1,16 @@
-//! Runtime loop connecting `orbinvexa-node` to `orbinvexa-hub` and dispatching E2E Host requests.
+//! Runtime loop connecting `orbinvexa-node` to `orbinvexa-hub`, enforcing Controller Ed25519
+//! authorization locks (`HandshakeInitV2`), displaying Connection SAS (`XXXX-XXXX-XXXX`),
+//! and dispatching E2E Host requests.
 
+use crypto::{IdentityKeyPair, IdentityPublicKey};
 use orbinvexa_client_core::{
-    ClientError, E2eStreamSession, HubEndpointConfig, IncomingRelayStream, OrbinvexaClient,
-    handle_incoming_transfer,
+    ClientError, E2eStreamSession, HandshakeContext, HubEndpointConfig, IncomingRelayStream,
+    OrbinvexaClient, handle_incoming_transfer, resolve_hub_pin_bytes,
 };
 use proto::{ControlMsg, E2eMsg, ErrorCode, PeerRole, StreamType};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::exec::execute_command;
@@ -21,19 +24,33 @@ pub struct NodeConfig {
     pub chunk_size: usize,
     /// Optional node nickname exchanged strictly inside Double Ratchet E2E under `blind` policy.
     pub node_name: Option<String>,
+    /// Controller Ed25519 public key pinned via v2 `orbx_` or `--controller-pubkey`.
+    pub expected_controller_key: Option<IdentityPublicKey>,
+    /// Optional explicit Node Ed25519 identity keypair (auto-generated per process if `None`).
+    pub node_identity: Option<Arc<IdentityKeyPair>>,
+    /// Explicit escape hatch allowing unsigned legacy handshakes when `expected_controller_key` is `None`.
+    pub allow_unpinned_controller: bool,
 }
 
-/// Connects to `orbinvexa-hub`, joins `channel_id` as `PeerRole::Node`, and serves encrypted
-/// `Command` and `FileTransfer` streams until shutdown or disconnect.
+/// Connects to `orbinvexa-hub`, joins `channel_id` as `PeerRole::Node`, and serves
+/// mutually authenticated Ed25519 + Double Ratchet `Command` and `FileTransfer` streams.
 pub async fn run_node(
     config: NodeConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
+    if config.expected_controller_key.is_none() && !config.allow_unpinned_controller {
+        return Err(ClientError::PolicyViolation(
+            "Zero-Trust policy: Node requires a pinned Controller Ed25519 public key (use a v2 `orbx_` invite key, --controller-pubkey, or --allow-unpinned-controller)"
+                .to_string(),
+        ));
+    }
+
     let endpoint = if config.endpoint.nickname.is_none() {
         config.endpoint.with_nickname(config.node_name.clone())
     } else {
         config.endpoint
     };
+    let tls_pin = endpoint.tls_pin.clone();
 
     let mut client = OrbinvexaClient::connect_hub(endpoint).await?;
     let password = config
@@ -45,14 +62,32 @@ pub async fn run_node(
         .join_channel(config.channel_id.clone(), password, PeerRole::Node)
         .await?;
 
+    let transport = Arc::clone(client.transport());
+    let hub_pin_bytes = resolve_hub_pin_bytes(
+        &tls_pin,
+        transport.peer_cert_sha256_hex().as_deref(),
+    );
+    let handshake_ctx = Arc::new(HandshakeContext {
+        channel_id: handle.channel_id.clone(),
+        hub_pin_bytes,
+    });
+    let node_identity = config
+        .node_identity
+        .unwrap_or_else(|| Arc::new(IdentityKeyPair::generate()));
+    let expected_controller_key = config.expected_controller_key;
+
     info!(
         channel = %handle.channel_id,
         peer_id = %handle.self_peer_id,
         policy = %client.nickname_policy(),
-        "orbinvexa-node joined channel and awaiting encrypted E2E streams"
+        node_pubkey = %node_identity.public_key().to_hex(),
+        controller_pinned = expected_controller_key.is_some(),
+        "orbinvexa-node joined channel and awaiting authenticated E2E streams"
     );
+    if expected_controller_key.is_none() {
+        warn!("--allow-unpinned-controller ACTIVE: accepting legacy unauthenticated handshakes");
+    }
 
-    let transport = Arc::clone(client.transport());
     let chunk_size = config.chunk_size.max(1024);
     let node_name = Arc::new(config.node_name.filter(|s| !s.trim().is_empty()));
 
@@ -96,11 +131,20 @@ pub async fn run_node(
                 match incoming_res {
                     Ok(Some(incoming)) => {
                         let name_ref = Arc::clone(&node_name);
+                        let ctx_ref = Arc::clone(&handshake_ctx);
+                        let id_ref = Arc::clone(&node_identity);
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                handle_incoming_stream(incoming, chunk_size, name_ref).await
+                            if let Err(err) = handle_incoming_stream(
+                                incoming,
+                                chunk_size,
+                                name_ref,
+                                &ctx_ref,
+                                &id_ref,
+                                expected_controller_key,
+                            )
+                            .await
                             {
-                                debug!("E2E stream ended with error: {err}");
+                                warn!("E2E stream rejected/ended: {err}");
                             }
                         });
                     }
@@ -126,13 +170,44 @@ async fn handle_incoming_stream(
     incoming: IncomingRelayStream,
     chunk_size: usize,
     node_name: Arc<Option<String>>,
+    ctx: &HandshakeContext,
+    node_identity: &IdentityKeyPair,
+    expected_controller_key: Option<IdentityPublicKey>,
 ) -> Result<(), ClientError> {
-    let mut session = E2eStreamSession::accept_responder(
-        incoming.source_peer_id,
-        incoming.stream_type,
-        incoming.stream,
-    )
-    .await?;
+    let mut session = match expected_controller_key {
+        Some(expected_pk) => {
+            E2eStreamSession::accept_responder_authenticated(
+                incoming.source_peer_id,
+                incoming.stream_type,
+                incoming.stream,
+                ctx,
+                node_identity,
+                expected_pk,
+            )
+            .await?
+        }
+        None => {
+            E2eStreamSession::accept_responder(
+                incoming.source_peer_id,
+                incoming.stream_type,
+                incoming.stream,
+            )
+            .await?
+        }
+    };
+
+    if let Some(sas) = session.connection_sas() {
+        info!(
+            peer_id = %incoming.source_peer_id,
+            stream = ?incoming.stream_type,
+            sas = %sas,
+            "authenticated Controller session established"
+        );
+        eprintln!(
+            "[ORBINVEXA-NODE] Authenticated peer={} stream={:?} Connection SAS: {}",
+            incoming.source_peer_id, incoming.stream_type, sas
+        );
+    }
 
     match incoming.stream_type {
         StreamType::Command => {

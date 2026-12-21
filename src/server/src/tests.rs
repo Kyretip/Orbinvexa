@@ -157,15 +157,10 @@ fn domain_config_layers_yaml_precedence_toml_compat_and_channel_rules() {
     assert_eq!(default_secure.rate_limit_refill_per_sec, 6.0);
 
     // 2. --local-open disables both host_auth and hub_auth
-    let local_open = HubConfig::from_layers(
-        None,
-        HubCliOverrides {
-            local_open: true,
-            ..HubCliOverrides::default()
-        },
-        &fast_hasher,
-    )
-    .expect("local-open config");
+    let mut ov_local = HubCliOverrides::default();
+    ov_local.local_open = true;
+    let local_open =
+        HubConfig::from_layers(None, ov_local, &fast_hasher).expect("local-open config");
     assert!(local_open.local_open);
     assert!(!local_open.require_host_auth);
     assert!(!local_open.require_hub_auth);
@@ -196,18 +191,13 @@ client:
     .expect("write orbin.yaml");
 
     let yaml_file_cfg = HubFileConfig::load_from_path(&yaml_path).expect("load orbin.yaml");
-    let yaml_cfg = HubConfig::from_layers(
-        Some(yaml_file_cfg),
-        HubCliOverrides {
-            config_path: Some(yaml_path.clone()),
-            bind_port: Some(6611),
-            nickname_policy: Some(NicknamePolicy::Blind),
-            ephemeral_tls: true,
-            ..HubCliOverrides::default()
-        },
-        &fast_hasher,
-    )
-    .expect("layered yaml config");
+    let mut ov_yaml = HubCliOverrides::default();
+    ov_yaml.config_path = Some(yaml_path.clone());
+    ov_yaml.bind_port = Some(6611);
+    ov_yaml.nickname_policy = Some(NicknamePolicy::Blind);
+    ov_yaml.ephemeral_tls = true;
+    let yaml_cfg =
+        HubConfig::from_layers(Some(yaml_file_cfg), ov_yaml, &fast_hasher).expect("layered yaml config");
 
     // CLI overrides win over orbin.yaml
     assert_eq!(yaml_cfg.bind_port, 6611);
@@ -250,15 +240,10 @@ rate_limit_ban_secs = 45
     .expect("write hub.toml");
 
     let file_cfg = HubFileConfig::load_from_path(&toml_path).expect("load legacy hub.toml");
-    let cfg = HubConfig::from_layers(
-        Some(file_cfg),
-        HubCliOverrides {
-            bind_port: Some(6600),
-            ..HubCliOverrides::default()
-        },
-        &fast_hasher,
-    )
-    .expect("layered toml config");
+    let mut ov_toml = HubCliOverrides::default();
+    ov_toml.bind_port = Some(6600);
+    let cfg =
+        HubConfig::from_layers(Some(file_cfg), ov_toml, &fast_hasher).expect("layered toml config");
 
     assert_eq!(cfg.bind_port, 6600);
     assert_eq!(cfg.max_total_connections, 128);
@@ -496,8 +481,11 @@ async fn quic_blind_relay_argon2id_disconnect_and_hot_reload_rebind() {
         .await
         .expect("read error")
     {
-        Some(ControlMsg::Error { code, .. }) => assert_eq!(code, ErrorCode::InvalidPassword),
-        other => panic!("expected InvalidPassword, got {other:?}"),
+        Some(ControlMsg::Error { code, msg }) => {
+            assert_eq!(code, ErrorCode::AuthFailed);
+            assert_eq!(msg, crate::application::hub_service::INVALID_CREDENTIALS_MSG);
+        }
+        other => panic!("expected anti-oracle AuthFailed, got {other:?}"),
     }
 
     // 3. Peer B (Node) joins with CORRECT password
@@ -727,22 +715,16 @@ async fn dual_layer_hub_password_and_host_token_enforcement() {
         iterations: 1,
         parallelism: 1,
     }));
-    let cfg = HubConfig::from_layers(
-        None,
-        HubCliOverrides {
-            bind_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            bind_port: Some(0),
-            require_host_auth: Some(true),
-            host_master_token: Some("MasterHostToken#99".to_string()),
-            require_hub_auth: Some(true),
-            hub_password: Some("HubGatePass#77".to_string()),
-            rate_limit_capacity: Some(60.0),
-            rate_limit_refill_per_sec: Some(20.0),
-            ..HubCliOverrides::default()
-        },
-        hasher.as_ref(),
-    )
-    .expect("dual-layer config");
+    let mut ov_dual = HubCliOverrides::default();
+    ov_dual.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov_dual.bind_port = Some(0);
+    ov_dual.require_host_auth = Some(true);
+    ov_dual.host_master_token = Some("MasterHostToken#99".to_string());
+    ov_dual.require_hub_auth = Some(true);
+    ov_dual.hub_password = Some("HubGatePass#77".to_string());
+    ov_dual.rate_limit_capacity = Some(60.0);
+    ov_dual.rate_limit_refill_per_sec = Some(20.0);
+    let cfg = HubConfig::from_layers(None, ov_dual, hasher.as_ref()).expect("dual-layer config");
 
     let limiter = Arc::new(TokenBucketRateLimiter::new(
         RateLimiterConfig::from_hub_config(&cfg),
@@ -1053,15 +1035,9 @@ rate_limit_refill_per_sec: 50.0
         parallelism: 1,
     }));
     let file_cfg = HubFileConfig::load_from_path(&yaml_path).expect("load yaml");
-    let hub_cfg = HubConfig::from_layers(
-        Some(file_cfg),
-        HubCliOverrides {
-            config_path: Some(yaml_path.clone()),
-            ..HubCliOverrides::default()
-        },
-        hasher.as_ref(),
-    )
-    .expect("build cfg");
+    let mut ov_admin = HubCliOverrides::default();
+    ov_admin.config_path = Some(yaml_path.clone());
+    let hub_cfg = HubConfig::from_layers(Some(file_cfg), ov_admin, hasher.as_ref()).expect("build cfg");
     let limiter = Arc::new(TokenBucketRateLimiter::new(
         RateLimiterConfig::from_hub_config(&hub_cfg),
     ));
@@ -1524,20 +1500,15 @@ async fn argon2id_kdf_semaphore_shields_against_flood_without_blocking_active_pe
     }
 
     let hasher = Arc::new(SlowMockHasher);
-    let hub_cfg = HubConfig::from_layers(
-        None,
-        HubCliOverrides {
-            bind_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            bind_port: Some(0),
-            require_host_auth: Some(false),
-            require_hub_auth: Some(true),
-            hub_password: Some("ShieldPass#2026".to_string()),
-            max_concurrent_kdf: Some(1),
-            ..HubCliOverrides::default()
-        },
-        hasher.as_ref(),
-    )
-    .expect("build shielded config");
+    let mut ov_shield = HubCliOverrides::default();
+    ov_shield.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov_shield.bind_port = Some(0);
+    ov_shield.require_host_auth = Some(false);
+    ov_shield.require_hub_auth = Some(true);
+    ov_shield.hub_password = Some("ShieldPass#2026".to_string());
+    ov_shield.max_concurrent_kdf = Some(1);
+    let hub_cfg =
+        HubConfig::from_layers(None, ov_shield, hasher.as_ref()).expect("build shielded config");
 
     let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig {
         capacity: 200.0,
@@ -1798,4 +1769,203 @@ async fn idle_eviction_and_server_capabilities_policy_advertisement() {
     assert!(status_txt.contains("evict_under_pressure=true"));
 
     server_b.shutdown();
+}
+
+#[tokio::test]
+async fn anti_oracle_uniform_errors_dummy_kdf_and_password_strength() {
+    use crate::application::hub_service::INVALID_CREDENTIALS_MSG;
+    use crypto::PasswordHasherPort;
+
+    // 1. Password strength enforcement on Hub config (`hub_password < 12` rejected)
+    let fast_hasher = Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    });
+    let mut weak_hub_ov = HubCliOverrides::default();
+    weak_hub_ov.require_hub_auth = Some(true);
+    weak_hub_ov.hub_password = Some("short11char".to_string());
+    assert!(
+        HubConfig::from_layers(None, weak_hub_ov, &fast_hasher).is_err(),
+        "hub_password < 12 chars must be rejected"
+    );
+
+    // 2. Slow mock hasher with max_concurrent_kdf = 1 to verify BOTH uniform responses
+    //    AND that non-existent channel probes trigger dummy Argon2id through kdf_semaphore!
+    struct SlowMockHasher;
+    impl PasswordHasherPort for SlowMockHasher {
+        fn hash_password(&self, password: &str) -> Result<String, crypto::CryptoError> {
+            Ok(format!("$argon2id$v=19$m=8192,t=1,p=1$salt${password}"))
+        }
+        fn verify_password(
+            &self,
+            password: &str,
+            phc_hash: &str,
+        ) -> Result<bool, crypto::CryptoError> {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(phc_hash.ends_with(&format!("${password}")))
+        }
+    }
+
+    let hasher = Arc::new(SlowMockHasher);
+    let mut ov = HubCliOverrides::default();
+    ov.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov.bind_port = Some(0);
+    ov.local_open = true;
+    ov.max_concurrent_kdf = Some(1);
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig {
+        capacity: 500.0,
+        refill_per_sec: 100.0,
+        max_auth_strikes: 100,
+        base_delay: Duration::from_millis(1),
+        ban_duration: Duration::from_secs(5),
+        max_tracked_ips: 1024,
+    }));
+    let hub = Arc::new(
+        HubService::new(SharedHubConfig::new(cfg), hasher, limiter)
+            .with_kdf_acquire_timeout(Duration::from_millis(60)),
+    );
+
+    struct NoopSink;
+    impl crate::ports::PeerControlSink for NoopSink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+    let sink: Arc<dyn crate::ports::PeerControlSink> = Arc::new(NoopSink);
+
+    let host = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)), Arc::clone(&sink))
+        .expect("reg host");
+
+    // Weak channel password (< 12 chars) MUST be rejected on CreateChannel
+    let (weak_ch_reply, _) = hub
+        .handle_control_msg(
+            host,
+            ControlMsg::CreateChannel {
+                password: Some("weak-pass!".to_string()),
+                max_peers: 4,
+                chunk_size: 65_536,
+            },
+        )
+        .await;
+    assert!(matches!(
+        weak_ch_reply,
+        Some(ControlMsg::Error {
+            code: ErrorCode::InvalidMessage,
+            ..
+        })
+    ));
+
+    // Strong channel password (>= 12 chars) succeeds
+    let (ok_ch_reply, _) = hub
+        .handle_control_msg(
+            host,
+            ControlMsg::CreateChannel {
+                password: Some("StrongChannelPass#2026".to_string()),
+                max_peers: 4,
+                chunk_size: 65_536,
+            },
+        )
+        .await;
+    let real_channel = match ok_ch_reply {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("expected ChannelCreated, got {other:?}"),
+    };
+
+    let probe_peer = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)), Arc::clone(&sink))
+        .expect("reg probe");
+
+    // Case A: Non-existent channel -> uniform AuthFailed + "invalid credentials"
+    let (err_missing_ch, _) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::JoinChannel {
+                channel_id: "ch_nonexistent_999".to_string(),
+                password: Some("WrongPassword#2026".to_string()),
+                role: PeerRole::Node,
+                nickname: None,
+            },
+        )
+        .await;
+
+    // Case B: Existing channel + missing password -> exact same AuthFailed + "invalid credentials"
+    let (err_no_pw, _) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::JoinChannel {
+                channel_id: real_channel.clone(),
+                password: None,
+                role: PeerRole::Node,
+                nickname: None,
+            },
+        )
+        .await;
+
+    // Case C: Existing channel + wrong password -> exact same AuthFailed + "invalid credentials"
+    let (err_wrong_pw, _) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::JoinChannel {
+                channel_id: real_channel,
+                password: Some("WrongPassword#2026".to_string()),
+                role: PeerRole::Node,
+                nickname: None,
+            },
+        )
+        .await;
+
+    let expected = Some(ControlMsg::Error {
+        code: ErrorCode::AuthFailed,
+        msg: INVALID_CREDENTIALS_MSG.to_string(),
+    });
+    assert_eq!(err_missing_ch, expected);
+    assert_eq!(err_no_pw, expected);
+    assert_eq!(err_wrong_pw, expected);
+
+    // Flood 4 concurrent joins for NON-EXISTENT channels: dummy KDF must engage kdf_semaphore
+    // so excess concurrent fake-channel scans get ServerBusy (proving dummy KDF ran!).
+    let mut scan_tasks = Vec::new();
+    for i in 10..14u8 {
+        let p = hub
+            .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 1, i)), Arc::clone(&sink))
+            .expect("reg scanner");
+        let h = Arc::clone(&hub);
+        scan_tasks.push(tokio::spawn(async move {
+            h.handle_control_msg(
+                p,
+                ControlMsg::JoinChannel {
+                    channel_id: format!("ch_fake_scan_{i}"),
+                    password: Some("GuessPassword#2026".to_string()),
+                    role: PeerRole::Node,
+                    nickname: None,
+                },
+            )
+            .await
+        }));
+    }
+    let mut busy_hits = 0usize;
+    let mut auth_fails = 0usize;
+    for t in scan_tasks {
+        let (reply, _) = t.await.expect("scan task");
+        match reply {
+            Some(ControlMsg::Error {
+                code: ErrorCode::ServerBusy,
+                ..
+            }) => busy_hits += 1,
+            Some(ControlMsg::Error {
+                code: ErrorCode::AuthFailed,
+                msg,
+            }) => {
+                assert_eq!(msg, INVALID_CREDENTIALS_MSG);
+                auth_fails += 1;
+            }
+            other => panic!("unexpected fake-channel scan reply: {other:?}"),
+        }
+    }
+    assert_eq!(auth_fails, 1, "only 1 dummy KDF permit fits within 60ms");
+    assert_eq!(
+        busy_hits, 3,
+        "remaining 3 fake-channel probes must be throttled by kdf_semaphore (dummy KDF active)"
+    );
 }

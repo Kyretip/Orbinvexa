@@ -217,6 +217,16 @@ fn e2e_msg_all_variants_roundtrip() {
             offset: 4096,
             allow_compression: false,
         },
+        E2eMsg::HandshakeInitV2 {
+            ephemeral_public_key: [0x33; 32],
+            controller_public_key: [0x44; 32],
+            signature: [0x55; 64],
+        },
+        E2eMsg::HandshakeAckV2 {
+            ephemeral_public_key: [0x66; 32],
+            node_public_key: [0x77; 32],
+            signature: [0x88; 64],
+        },
     ];
 
     for msg in messages {
@@ -421,4 +431,68 @@ fn e2e_msg_legacy_uncompressed_wire_backward_compat() {
             data: vec![1, 2, 3],
         }
     );
+}
+
+#[test]
+fn invite_key_v1_and_v2_backward_compat_and_e2e_handshake_v2_roundtrip() {
+    use crate::{INVITE_KEY_VERSION, INVITE_KEY_VERSION_V1};
+
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Legacy v1 invite key decodes cleanly with controller_public_key = None
+    let v1 = InviteKey::new(
+        "127.0.0.1:4433",
+        PinKind::Sha256,
+        pin,
+        "ch_v1_legacy",
+        Some("ChannelPass#2026".to_string()),
+        None,
+    )
+    .expect("build v1");
+    assert_eq!(v1.version, INVITE_KEY_VERSION_V1);
+    let v1_encoded = v1.encode().expect("encode v1");
+    let v1_decoded = InviteKey::decode(&v1_encoded).expect("decode v1");
+    assert_eq!(v1_decoded.version, INVITE_KEY_VERSION_V1);
+    assert_eq!(v1_decoded.controller_public_key, None);
+    assert_eq!(v1_decoded.channel_id, "ch_v1_legacy");
+
+    // 2. Phase 11 v2 invite key carries 32-byte Controller Ed25519 public key
+    let ctrl_pk = [0xA7u8; 32];
+    let v2 = InviteKey::new_v2(
+        "127.0.0.1:4433",
+        PinKind::Blake3,
+        pin,
+        "ch_v2_secure",
+        Some("StrongPass#2026!".to_string()),
+        Some("HubGatePass#2026!".to_string()),
+        ctrl_pk,
+    )
+    .expect("build v2");
+    assert_eq!(v2.version, INVITE_KEY_VERSION);
+    let v2_encoded = v2.encode().expect("encode v2");
+    let v2_decoded = InviteKey::decode(&v2_encoded).expect("decode v2");
+    assert_eq!(v2_decoded.version, INVITE_KEY_VERSION);
+    assert_eq!(v2_decoded.controller_public_key, Some(ctrl_pk));
+    assert_eq!(v2_decoded.channel_password.as_deref(), Some("StrongPass#2026!"));
+    assert_eq!(v2_decoded.hub_password.as_deref(), Some("HubGatePass#2026!"));
+
+    // 3. Legacy E2eMsg::HandshakeInit (variant 0) & HandshakeAck (variant 1) bincode compatibility
+    let mut legacy_hs_init = Vec::with_capacity(36);
+    legacy_hs_init.extend_from_slice(&0u32.to_le_bytes());
+    legacy_hs_init.extend_from_slice(&[0x19u8; 32]);
+    assert_eq!(
+        decode_e2e(&legacy_hs_init).expect("decode legacy HandshakeInit"),
+        E2eMsg::HandshakeInit {
+            public_key: [0x19u8; 32]
+        }
+    );
+
+    // 4. HandshakeInitV2 / HandshakeAckV2 roundtrip
+    let init_v2 = E2eMsg::HandshakeInitV2 {
+        ephemeral_public_key: [0x11; 32],
+        controller_public_key: ctrl_pk,
+        signature: [0x22; 64],
+    };
+    let wire = encode_e2e(&init_v2).expect("encode HandshakeInitV2");
+    assert_eq!(decode_e2e(&wire).expect("decode HandshakeInitV2"), init_v2);
 }

@@ -1,8 +1,13 @@
 //! Single-line API-key-style connection token (`orbx_...`).
 //!
-//! Encodes Hub address, TLS pin (SHA-256 or BLAKE3), channel ID, and optional
-//! channel/hub passwords into a compact Base64url string. Sensitive decoded
-//! fields are scrubbed from memory on drop via `zeroize`.
+//! - **v2 (default, Phase 11 Zero-Trust):** Encodes Hub address, TLS pin (SHA-256 or BLAKE3),
+//!   channel ID, optional channel/hub passwords, AND the Controller's 32-byte Ed25519 public key
+//!   (`controller_public_key`) so target Nodes cryptographically lock command/transfer access
+//!   exclusively to the inviting Controller.
+//! - **v1 (legacy decode-compatible):** Decodes older `orbx_` keys without `controller_public_key`
+//!   (`controller_public_key = None`).
+//!
+//! Sensitive decoded fields and intermediate wire buffers are scrubbed from RAM on drop via `zeroize`.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -16,8 +21,11 @@ use crate::{ChannelId, ProtoError};
 /// Mandatory prefix for all ORBINVEXA single-line invite keys.
 pub const INVITE_KEY_PREFIX: &str = "orbx_";
 
-/// Current invite key payload schema version.
-pub const INVITE_KEY_VERSION: u8 = 1;
+/// Legacy invite key schema version (pre-Phase 11, without `controller_public_key`).
+pub const INVITE_KEY_VERSION_V1: u8 = 1;
+
+/// Current invite key payload schema version (v2: includes Controller Ed25519 public key).
+pub const INVITE_KEY_VERSION: u8 = 2;
 
 /// Upper bound on decoded binary invite payload size (4 KiB).
 const MAX_INVITE_PAYLOAD_BYTES: usize = 4096;
@@ -35,7 +43,7 @@ pub enum PinKind {
 /// Decoded ORBINVEXA single-line connection invite key (`orbx_...`).
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct InviteKey {
-    /// Schema version (currently `1`).
+    /// Schema version (`1` legacy or `2` with Controller Ed25519 public key).
     #[zeroize(skip)]
     pub version: u8,
     /// Target Hub `host:port` socket address.
@@ -51,11 +59,14 @@ pub struct InviteKey {
     pub channel_password: Option<String>,
     /// Optional Hub access password (`require_hub_auth`).
     pub hub_password: Option<String>,
+    /// Controller's 32-byte Ed25519 public identity key (`Some` in v2, `None` in legacy v1).
+    #[zeroize(skip)]
+    pub controller_public_key: Option<[u8; 32]>,
 }
 
-/// Compact internal binary representation serialized before Base64url encoding.
+/// Legacy v1 internal binary representation serialized before Base64url encoding.
 #[derive(Serialize, Deserialize)]
-struct WireInviteKey {
+struct WireInviteKeyV1 {
     version: u8,
     hub_addr: String,
     pin_kind: PinKind,
@@ -65,8 +76,45 @@ struct WireInviteKey {
     hub_password: Option<String>,
 }
 
+impl Drop for WireInviteKeyV1 {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.channel_password {
+            pw.zeroize();
+        }
+        if let Some(ref mut pw) = self.hub_password {
+            pw.zeroize();
+        }
+    }
+}
+
+/// Phase 11 v2 internal binary representation carrying `controller_public_key`.
+#[derive(Serialize, Deserialize)]
+struct WireInviteKeyV2 {
+    version: u8,
+    hub_addr: String,
+    pin_kind: PinKind,
+    pin_bytes: [u8; 32],
+    channel_id: String,
+    channel_password: Option<String>,
+    hub_password: Option<String>,
+    controller_public_key: [u8; 32],
+}
+
+impl Drop for WireInviteKeyV2 {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.channel_password {
+            pw.zeroize();
+        }
+        if let Some(ref mut pw) = self.hub_password {
+            pw.zeroize();
+        }
+    }
+}
+
 impl InviteKey {
-    /// Constructs a new v1 [`InviteKey`], normalizing the hex pin to lowercase.
+    /// Constructs a legacy v1 [`InviteKey`] without a Controller Ed25519 public key.
+    ///
+    /// Prefer [`InviteKey::new_v2`] for all Zero-Trust Phase 11+ workflows.
     pub fn new(
         hub_addr: impl Into<String>,
         pin_kind: PinKind,
@@ -76,6 +124,30 @@ impl InviteKey {
         hub_password: Option<String>,
     ) -> Result<Self, ProtoError> {
         let key = Self {
+            version: INVITE_KEY_VERSION_V1,
+            hub_addr: hub_addr.into().trim().to_string(),
+            pin_kind,
+            pin: normalize_hex_pin(pin_hex.as_ref())?,
+            channel_id: channel_id.into().trim().to_string(),
+            channel_password: channel_password.filter(|s| !s.is_empty()),
+            hub_password: hub_password.filter(|s| !s.is_empty()),
+            controller_public_key: None,
+        };
+        key.validate()?;
+        Ok(key)
+    }
+
+    /// Constructs a Zero-Trust v2 [`InviteKey`] binding the inviting Controller's Ed25519 public key.
+    pub fn new_v2(
+        hub_addr: impl Into<String>,
+        pin_kind: PinKind,
+        pin_hex: impl AsRef<str>,
+        channel_id: impl Into<String>,
+        channel_password: Option<String>,
+        hub_password: Option<String>,
+        controller_public_key: [u8; 32],
+    ) -> Result<Self, ProtoError> {
+        let key = Self {
             version: INVITE_KEY_VERSION,
             hub_addr: hub_addr.into().trim().to_string(),
             pin_kind,
@@ -83,6 +155,7 @@ impl InviteKey {
             channel_id: channel_id.into().trim().to_string(),
             channel_password: channel_password.filter(|s| !s.is_empty()),
             hub_password: hub_password.filter(|s| !s.is_empty()),
+            controller_public_key: Some(controller_public_key),
         };
         key.validate()?;
         Ok(key)
@@ -90,11 +163,26 @@ impl InviteKey {
 
     /// Validates all domain invariants of this invite key.
     pub fn validate(&self) -> Result<(), ProtoError> {
-        if self.version != INVITE_KEY_VERSION {
-            return Err(ProtoError::InvalidInviteKey(format!(
-                "unsupported invite key version {} (expected {})",
-                self.version, INVITE_KEY_VERSION
-            )));
+        match self.version {
+            INVITE_KEY_VERSION_V1 => {
+                if self.controller_public_key.is_some() {
+                    return Err(ProtoError::InvalidInviteKey(
+                        "v1 invite key cannot carry controller_public_key".to_string(),
+                    ));
+                }
+            }
+            INVITE_KEY_VERSION => {
+                if self.controller_public_key.is_none() {
+                    return Err(ProtoError::InvalidInviteKey(
+                        "v2 invite key requires controller_public_key".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ProtoError::InvalidInviteKey(format!(
+                    "unsupported invite key version {other} (supported: {INVITE_KEY_VERSION_V1}, {INVITE_KEY_VERSION})"
+                )));
+            }
         }
         if self.hub_addr.trim().is_empty() {
             return Err(ProtoError::InvalidInviteKey(
@@ -111,19 +199,49 @@ impl InviteKey {
     pub fn encode(&self) -> Result<Zeroizing<String>, ProtoError> {
         self.validate()?;
         let pin_bytes = decode_hex_32(&self.pin)?;
-        let wire = WireInviteKey {
-            version: self.version,
-            hub_addr: self.hub_addr.clone(),
-            pin_kind: self.pin_kind,
-            pin_bytes,
-            channel_id: self.channel_id.clone(),
-            channel_password: self.channel_password.clone(),
-            hub_password: self.hub_password.clone(),
+
+        let mut raw = match self.version {
+            INVITE_KEY_VERSION_V1 => {
+                let wire = WireInviteKeyV1 {
+                    version: INVITE_KEY_VERSION_V1,
+                    hub_addr: self.hub_addr.clone(),
+                    pin_kind: self.pin_kind,
+                    pin_bytes,
+                    channel_id: self.channel_id.clone(),
+                    channel_password: self.channel_password.clone(),
+                    hub_password: self.hub_password.clone(),
+                };
+                bincode_opts()
+                    .serialize(&wire)
+                    .map_err(|e| ProtoError::InvalidInviteKey(format!("serialization failed: {e}")))?
+            }
+            INVITE_KEY_VERSION => {
+                let controller_public_key = self.controller_public_key.ok_or_else(|| {
+                    ProtoError::InvalidInviteKey(
+                        "v2 invite key missing controller_public_key".to_string(),
+                    )
+                })?;
+                let wire = WireInviteKeyV2 {
+                    version: INVITE_KEY_VERSION,
+                    hub_addr: self.hub_addr.clone(),
+                    pin_kind: self.pin_kind,
+                    pin_bytes,
+                    channel_id: self.channel_id.clone(),
+                    channel_password: self.channel_password.clone(),
+                    hub_password: self.hub_password.clone(),
+                    controller_public_key,
+                };
+                bincode_opts()
+                    .serialize(&wire)
+                    .map_err(|e| ProtoError::InvalidInviteKey(format!("serialization failed: {e}")))?
+            }
+            other => {
+                return Err(ProtoError::InvalidInviteKey(format!(
+                    "unsupported invite key version {other}"
+                )));
+            }
         };
 
-        let mut raw = bincode_opts()
-            .serialize(&wire)
-            .map_err(|e| ProtoError::InvalidInviteKey(format!("serialization failed: {e}")))?;
         if raw.len() > MAX_INVITE_PAYLOAD_BYTES {
             raw.zeroize();
             return Err(ProtoError::InvalidInviteKey(
@@ -138,7 +256,7 @@ impl InviteKey {
         Ok(Zeroizing::new(out))
     }
 
-    /// Decodes and validates an `orbx_<base64url>` single-line invite key.
+    /// Decodes and validates an `orbx_<base64url>` invite key (supports both legacy v1 and Zero-Trust v2).
     pub fn decode(raw: &str) -> Result<Self, ProtoError> {
         let trimmed = raw.trim();
         let encoded = trimmed.strip_prefix(INVITE_KEY_PREFIX).ok_or_else(|| {
@@ -156,27 +274,57 @@ impl InviteKey {
             .decode(encoded.as_bytes())
             .map_err(|e| ProtoError::InvalidInviteKey(format!("base64url decode failed: {e}")))?;
 
-        if bytes.len() > MAX_INVITE_PAYLOAD_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_INVITE_PAYLOAD_BYTES {
             bytes.zeroize();
             return Err(ProtoError::InvalidInviteKey(
-                "invite key payload exceeds maximum size".to_string(),
+                "invite key payload size out of bounds".to_string(),
             ));
         }
 
-        let wire_res: Result<WireInviteKey, _> = bincode_opts().deserialize(&bytes);
-        bytes.zeroize();
-        let wire = wire_res
-            .map_err(|e| ProtoError::InvalidInviteKey(format!("payload decode failed: {e}")))?;
-
-        let key = Self {
-            version: wire.version,
-            hub_addr: wire.hub_addr,
-            pin_kind: wire.pin_kind,
-            pin: encode_hex_32(&wire.pin_bytes),
-            channel_id: wire.channel_id,
-            channel_password: wire.channel_password.filter(|s| !s.is_empty()),
-            hub_password: wire.hub_password.filter(|s| !s.is_empty()),
+        let version_tag = bytes[0];
+        let key = match version_tag {
+            INVITE_KEY_VERSION_V1 => {
+                let wire_res: Result<WireInviteKeyV1, _> = bincode_opts().deserialize(&bytes);
+                bytes.zeroize();
+                let mut wire = wire_res.map_err(|e| {
+                    ProtoError::InvalidInviteKey(format!("v1 payload decode failed: {e}"))
+                })?;
+                Self {
+                    version: wire.version,
+                    hub_addr: std::mem::take(&mut wire.hub_addr),
+                    pin_kind: wire.pin_kind,
+                    pin: encode_hex_32(&wire.pin_bytes),
+                    channel_id: std::mem::take(&mut wire.channel_id),
+                    channel_password: wire.channel_password.take().filter(|s| !s.is_empty()),
+                    hub_password: wire.hub_password.take().filter(|s| !s.is_empty()),
+                    controller_public_key: None,
+                }
+            }
+            INVITE_KEY_VERSION => {
+                let wire_res: Result<WireInviteKeyV2, _> = bincode_opts().deserialize(&bytes);
+                bytes.zeroize();
+                let mut wire = wire_res.map_err(|e| {
+                    ProtoError::InvalidInviteKey(format!("v2 payload decode failed: {e}"))
+                })?;
+                Self {
+                    version: wire.version,
+                    hub_addr: std::mem::take(&mut wire.hub_addr),
+                    pin_kind: wire.pin_kind,
+                    pin: encode_hex_32(&wire.pin_bytes),
+                    channel_id: std::mem::take(&mut wire.channel_id),
+                    channel_password: wire.channel_password.take().filter(|s| !s.is_empty()),
+                    hub_password: wire.hub_password.take().filter(|s| !s.is_empty()),
+                    controller_public_key: Some(wire.controller_public_key),
+                }
+            }
+            other => {
+                bytes.zeroize();
+                return Err(ProtoError::InvalidInviteKey(format!(
+                    "unsupported invite key version {other} (supported: {INVITE_KEY_VERSION_V1}, {INVITE_KEY_VERSION})"
+                )));
+            }
         };
+
         key.validate()?;
         Ok(key)
     }
@@ -192,6 +340,10 @@ impl fmt::Debug for InviteKey {
             .field("channel_id", &self.channel_id)
             .field("has_channel_password", &self.channel_password.is_some())
             .field("has_hub_password", &self.hub_password.is_some())
+            .field(
+                "has_controller_public_key",
+                &self.controller_public_key.is_some(),
+            )
             .finish()
     }
 }

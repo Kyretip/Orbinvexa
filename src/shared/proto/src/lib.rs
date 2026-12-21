@@ -24,7 +24,9 @@ pub use control::{ControlMsg, NicknamePolicy, PeerRole, default_evict_idle_under
 pub use e2e::{E2eMsg, FsEntry, ShellType};
 pub use envelope::{ENVELOPE_HEADER_LEN, Envelope, StreamType};
 pub use error::{ErrorCode, ProtoError};
-pub use invite::{INVITE_KEY_PREFIX, INVITE_KEY_VERSION, InviteKey, PinKind};
+pub use invite::{
+    INVITE_KEY_PREFIX, INVITE_KEY_VERSION, INVITE_KEY_VERSION_V1, InviteKey, PinKind,
+};
 pub use types::{ChannelId, PeerId, RequestId};
 
 /// Protocol version identifier for ORBINVEXA wire frames.

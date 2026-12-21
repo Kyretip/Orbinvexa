@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroize;
 
 use orbinvexa_hub::adapters::console::run_stdin_console;
 use orbinvexa_hub::adapters::quic::QuicHubServer;
@@ -109,15 +110,28 @@ struct CliArgs {
     max_concurrent_kdf: Option<usize>,
 }
 
+impl Drop for CliArgs {
+    fn drop(&mut self) {
+        if let Some(ref mut t) = self.host_master_token {
+            t.zeroize();
+        }
+        if let Some(ref mut p) = self.hub_password {
+            p.zeroize();
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    crypto::harden_process_memory();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = CliArgs::parse();
+    let mut args = CliArgs::parse();
 
     let resolved_config_path = match &args.config {
         Some(path) => Some(path.clone()),
@@ -140,16 +154,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_total_connections: args.max_total_connections,
             max_peers_per_channel: args.max_peers_per_channel,
             require_host_auth: args.require_host_auth,
-            host_master_token: args.host_master_token,
+            host_master_token: args.host_master_token.take(),
             require_hub_auth: args.require_hub_auth,
-            hub_password: args.hub_password,
+            hub_password: args.hub_password.take(),
             local_open: args.local_open,
             rate_limit_capacity: args.rate_limit_capacity,
             rate_limit_refill_per_sec: args.rate_limit_refill_per_sec,
             rate_limit_max_auth_strikes: args.rate_limit_max_auth_strikes,
             rate_limit_ban_secs: args.rate_limit_ban_secs,
-            tls_cert_path: args.tls_cert_path,
-            tls_key_path: args.tls_key_path,
+            tls_cert_path: args.tls_cert_path.take(),
+            tls_key_path: args.tls_key_path.take(),
             ephemeral_tls: args.ephemeral_tls,
             nickname_policy: args.nickname_policy,
             idle_session_timeout_secs: args.idle_session_timeout_secs,

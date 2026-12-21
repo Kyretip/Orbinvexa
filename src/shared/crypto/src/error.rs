@@ -49,6 +49,18 @@ pub enum CryptoError {
     #[error("invalid hexadecimal BLAKE3 digest")]
     InvalidHexDigest,
 
+    /// Invalid or malformed Ed25519 identity key.
+    #[error("invalid Ed25519 identity key")]
+    InvalidIdentityKey,
+
+    /// Ed25519 digital signature verification failed (possible tampering or unauthorized peer).
+    #[error("Ed25519 signature verification failed")]
+    SignatureVerificationFailed,
+
+    /// Password does not satisfy minimum strength requirements.
+    #[error("password must be at least {min_len} characters and non-whitespace")]
+    WeakPassword { min_len: usize },
+
     /// Underlying I/O error during streaming file hashing.
     #[error("I/O error while hashing stream: {0}")]
     IoError(#[from] std::io::Error),
