@@ -98,3 +98,150 @@ fn fs_utf8_roundtrip_and_windows_file_lock_detection() {
     let _ = std::fs::remove_file(&utf8_file);
     let _ = std::fs::remove_dir(&tmp_dir);
 }
+
+#[tokio::test]
+async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
+    use crypto::IdentityKeyPair;
+    use orbinvexa_client_core::ports::BoxFuture;
+    use orbinvexa_client_core::{
+        ClientError, HubEndpointConfig, IncomingRelayStream, RelayStream, TlsPinMode, TransportPort,
+    };
+    use proto::{ControlMsg, NicknamePolicy, PeerId, StreamType};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{Mutex, mpsc, watch};
+
+    use crate::runtime::{NodeConfig, NodeExitReason, run_node_with_transport};
+
+    struct MockNodeTransport {
+        inbound_rx: Mutex<mpsc::UnboundedReceiver<ControlMsg>>,
+        inbound_tx: mpsc::UnboundedSender<ControlMsg>,
+        closed: AtomicBool,
+    }
+
+    impl MockNodeTransport {
+        fn new() -> Arc<Self> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(ControlMsg::ServerCapabilities {
+                protocol_version: proto::PROTOCOL_VERSION,
+                nickname_policy: NicknamePolicy::Blind,
+                idle_session_timeout_secs: None,
+                evict_idle_under_pressure: true,
+            });
+            Arc::new(Self {
+                inbound_rx: Mutex::new(rx),
+                inbound_tx: tx,
+                closed: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl TransportPort for MockNodeTransport {
+        fn send_control(&self, msg: ControlMsg) -> BoxFuture<'_, Result<(), ClientError>> {
+            Box::pin(async move {
+                if let ControlMsg::JoinChannel { channel_id, role, .. } = msg {
+                    let _ = self.inbound_tx.send(ControlMsg::PeerJoined {
+                        channel_id,
+                        peer_id: 42,
+                        role,
+                        nickname: None,
+                    });
+                }
+                Ok(())
+            })
+        }
+
+        fn recv_control(&self) -> BoxFuture<'_, Result<Option<ControlMsg>, ClientError>> {
+            Box::pin(async move {
+                let mut rx = self.inbound_rx.lock().await;
+                Ok(rx.recv().await)
+            })
+        }
+
+        fn open_relay_stream(
+            &self,
+            _target: PeerId,
+            _stream_type: StreamType,
+        ) -> BoxFuture<'_, Result<RelayStream, ClientError>> {
+            Box::pin(async { Err(ClientError::Transport("unused".to_string())) })
+        }
+
+        fn accept_relay_stream(
+            &self,
+        ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>> {
+            Box::pin(async {
+                std::future::pending::<Result<Option<IncomingRelayStream>, ClientError>>().await
+            })
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let controller_kp = IdentityKeyPair::generate();
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::InsecureSkipVerify,
+        None,
+    );
+
+    // 1. Short local --ttl expires cleanly even while Hub stays open indefinitely.
+    let transport_ttl = MockNodeTransport::new();
+    let (_tx1, rx1) = watch::channel(false);
+    let reason_ttl = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_node_with_transport(
+            Arc::clone(&transport_ttl) as Arc<dyn TransportPort>,
+            NodeConfig {
+                endpoint: endpoint.clone(),
+                channel_id: "ch_node_ttl".to_string(),
+                channel_password: None,
+                chunk_size: 65_536,
+                node_name: Some("ttl-node".to_string()),
+                expected_controller_key: Some(controller_kp.public_key()),
+                node_identity: None,
+                allow_unpinned_controller: false,
+                ttl: Some(Duration::from_millis(180)),
+                idle_timeout: Some(Duration::from_secs(60)),
+            },
+            rx1,
+        ),
+    )
+    .await
+    .expect("ttl test completed promptly")
+    .expect("clean ttl exit");
+    assert_eq!(reason_ttl, NodeExitReason::TtlExpired);
+    assert!(transport_ttl.closed.load(Ordering::SeqCst));
+
+    // 2. Short local --idle-timeout expires cleanly when zero E2E streams arrive.
+    let transport_idle = MockNodeTransport::new();
+    let (_tx2, rx2) = watch::channel(false);
+    let reason_idle = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_node_with_transport(
+            Arc::clone(&transport_idle) as Arc<dyn TransportPort>,
+            NodeConfig {
+                endpoint,
+                channel_id: "ch_node_idle".to_string(),
+                channel_password: None,
+                chunk_size: 65_536,
+                node_name: Some("idle-node".to_string()),
+                expected_controller_key: Some(controller_kp.public_key()),
+                node_identity: None,
+                allow_unpinned_controller: false,
+                ttl: Some(Duration::from_secs(60)),
+                idle_timeout: Some(Duration::from_millis(180)),
+            },
+            rx2,
+        ),
+    )
+    .await
+    .expect("idle test completed promptly")
+    .expect("clean idle exit");
+    assert_eq!(reason_idle, NodeExitReason::IdleTimeout);
+    assert!(transport_idle.closed.load(Ordering::SeqCst));
+}

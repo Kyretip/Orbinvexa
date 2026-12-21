@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::HubRelayTransport;
 use crate::domain::{
@@ -235,12 +235,25 @@ impl OrbinvexaClient {
         }
     }
 
-    /// Allocates a new blind-relay channel on the Hub (`PeerRole::Host`).
+    /// Allocates a new blind-relay channel on the Hub (`PeerRole::Host`) with Hub-default TTL.
     pub async fn create_channel(
+        &mut self,
+        password: Option<String>,
+        max_peers: u16,
+        chunk_size: u32,
+    ) -> Result<ChannelHandle, ClientError> {
+        self.create_channel_with_ttl(password, max_peers, chunk_size, None)
+            .await
+    }
+
+    /// Allocates a new blind-relay channel on the Hub (`PeerRole::Host`) using `CreateChannelV2`
+    /// with optional `requested_ttl_secs`, returning the opaque `owner_token` and Hub-enforced TTL.
+    pub async fn create_channel_with_ttl(
         &mut self,
         mut password: Option<String>,
         max_peers: u16,
         chunk_size: u32,
+        requested_ttl_secs: Option<u64>,
     ) -> Result<ChannelHandle, ClientError> {
         let req_chunk = if chunk_size == 0 {
             DEFAULT_TRANSFER_CHUNK_SIZE as u32
@@ -249,10 +262,11 @@ impl OrbinvexaClient {
         };
 
         self.transport
-            .send_control(ControlMsg::CreateChannel {
+            .send_control(ControlMsg::CreateChannelV2 {
                 password: password.clone(),
                 max_peers,
                 chunk_size: req_chunk,
+                requested_ttl_secs,
             })
             .await?;
         if let Some(ref mut p) = password {
@@ -260,6 +274,30 @@ impl OrbinvexaClient {
         }
 
         match self.transport.recv_control().await? {
+            Some(ControlMsg::ChannelCreatedV2 {
+                channel_id,
+                peer_id,
+                max_peers,
+                chunk_size,
+                mut owner_token,
+                effective_ttl_secs,
+            }) => {
+                self.chunk_size = (chunk_size as usize).max(1024);
+                let token_wrapped = Zeroizing::new(owner_token);
+                owner_token.zeroize();
+                let handle = ChannelHandle {
+                    channel_id,
+                    self_peer_id: PeerId::new(peer_id),
+                    max_peers,
+                    chunk_size,
+                    known_peers: Vec::new(),
+                    peer_nicknames: HashMap::new(),
+                    owner_token: Some(token_wrapped),
+                    effective_ttl_secs,
+                };
+                self.channel = Some(handle.clone());
+                Ok(handle)
+            }
             Some(ControlMsg::ChannelCreated {
                 channel_id,
                 peer_id,
@@ -274,6 +312,8 @@ impl OrbinvexaClient {
                     chunk_size,
                     known_peers: Vec::new(),
                     peer_nicknames: HashMap::new(),
+                    owner_token: None,
+                    effective_ttl_secs: None,
                 };
                 self.channel = Some(handle.clone());
                 Ok(handle)
@@ -281,6 +321,62 @@ impl OrbinvexaClient {
             Some(ControlMsg::Error { code, msg }) => Err(ClientError::Remote { code, msg }),
             other => Err(ClientError::Transport(format!(
                 "unexpected create_channel response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends owner-authenticated `ControlMsg::CloseChannel` to immediately delete the channel
+    /// and disconnect all other attached peers/Nodes.
+    pub async fn close_channel(
+        &self,
+        channel_id: &str,
+        mut owner_token: [u8; 32],
+    ) -> Result<u32, ClientError> {
+        let send_res = self
+            .transport
+            .send_control(ControlMsg::CloseChannel {
+                channel_id: channel_id.to_string(),
+                owner_token,
+            })
+            .await;
+        owner_token.zeroize();
+        send_res?;
+
+        match self.transport.recv_control().await? {
+            Some(ControlMsg::ChannelClosed {
+                disconnected_peers, ..
+            }) => Ok(disconnected_peers),
+            Some(ControlMsg::Error { code, msg }) => Err(ClientError::Remote { code, msg }),
+            other => Err(ClientError::Transport(format!(
+                "unexpected close_channel response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends owner-authenticated `ControlMsg::ReclaimChannelOwnership` after rejoining a channel
+    /// within the Hub's `master_grace_timeout_secs` window.
+    pub async fn reclaim_channel_ownership(
+        &self,
+        channel_id: &str,
+        mut owner_token: [u8; 32],
+    ) -> Result<Option<u64>, ClientError> {
+        let send_res = self
+            .transport
+            .send_control(ControlMsg::ReclaimChannelOwnership {
+                channel_id: channel_id.to_string(),
+                owner_token,
+            })
+            .await;
+        owner_token.zeroize();
+        send_res?;
+
+        match self.transport.recv_control().await? {
+            Some(ControlMsg::OwnershipReclaimed {
+                effective_ttl_secs, ..
+            }) => Ok(effective_ttl_secs),
+            Some(ControlMsg::Error { code, msg }) => Err(ClientError::Remote { code, msg }),
+            other => Err(ClientError::Transport(format!(
+                "unexpected reclaim_channel_ownership response: {other:?}"
             ))),
         }
     }
@@ -374,6 +470,8 @@ impl OrbinvexaClient {
                             chunk_size: self.chunk_size as u32,
                             known_peers,
                             peer_nicknames,
+                            owner_token: None,
+                            effective_ttl_secs: None,
                         };
                         self.channel = Some(handle.clone());
                         return Ok(handle);

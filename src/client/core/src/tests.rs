@@ -132,6 +132,7 @@ struct HubChannelSlot {
     password: Option<String>,
     max_peers: u16,
     peers: Vec<PeerId>,
+    owner_token: [u8; 32],
 }
 
 struct InMemoryBlindHub {
@@ -140,6 +141,7 @@ struct InMemoryBlindHub {
     next_chan_id: AtomicU32,
     host_connections: AtomicUsize,
     saw_plaintext_nickname: AtomicBool,
+    close_channel_calls: AtomicUsize,
     peers: StdMutex<HashMap<PeerId, HubPeerSlot>>,
     channels: StdMutex<HashMap<String, HubChannelSlot>>,
 }
@@ -152,6 +154,7 @@ impl InMemoryBlindHub {
             next_chan_id: AtomicU32::new(1),
             host_connections: AtomicUsize::new(0),
             saw_plaintext_nickname: AtomicBool::new(false),
+            close_channel_calls: AtomicUsize::new(0),
             peers: StdMutex::new(HashMap::new()),
             channels: StdMutex::new(HashMap::new()),
         })
@@ -235,6 +238,7 @@ impl TransportPort for InMemoryPeerTransport {
                             password,
                             max_peers,
                             peers: vec![self.peer_id],
+                            owner_token: [0x42; 32],
                         },
                     );
                     if let Some(slot) = self
@@ -252,6 +256,79 @@ impl TransportPort for InMemoryPeerTransport {
                         peer_id: self.peer_id.as_u32(),
                         max_peers,
                         chunk_size,
+                    });
+                }
+                ControlMsg::CreateChannelV2 {
+                    password,
+                    max_peers,
+                    chunk_size,
+                    requested_ttl_secs,
+                } => {
+                    let ch_id = format!(
+                        "ch_test_{:02}",
+                        self.hub.next_chan_id.fetch_add(1, Ordering::SeqCst)
+                    );
+                    let owner_token = [0x42; 32];
+                    let effective_ttl_secs = Some(requested_ttl_secs.unwrap_or(3600).min(86_400));
+                    self.hub.channels.lock().expect("ch lock").insert(
+                        ch_id.clone(),
+                        HubChannelSlot {
+                            password,
+                            max_peers,
+                            peers: vec![self.peer_id],
+                            owner_token,
+                        },
+                    );
+                    if let Some(slot) = self
+                        .hub
+                        .peers
+                        .lock()
+                        .expect("peers lock")
+                        .get_mut(&self.peer_id)
+                    {
+                        slot.role = Some(PeerRole::Host);
+                        slot.channel_id = Some(ch_id.clone());
+                    }
+                    let _ = reply_tx.send(ControlMsg::ChannelCreatedV2 {
+                        channel_id: ch_id,
+                        peer_id: self.peer_id.as_u32(),
+                        max_peers,
+                        chunk_size,
+                        owner_token,
+                        effective_ttl_secs,
+                    });
+                }
+                ControlMsg::CloseChannel {
+                    channel_id,
+                    owner_token,
+                } => {
+                    let removed = {
+                        let mut ch_map = self.hub.channels.lock().expect("ch lock");
+                        match ch_map.get(&channel_id) {
+                            Some(ch) if ch.owner_token == owner_token => ch_map.remove(&channel_id),
+                            Some(_) => {
+                                let _ = reply_tx.send(ControlMsg::Error {
+                                    code: ErrorCode::PermissionDenied,
+                                    msg: "invalid owner token".to_string(),
+                                });
+                                return Ok(());
+                            }
+                            None => {
+                                let _ = reply_tx.send(ControlMsg::Error {
+                                    code: ErrorCode::ChannelNotFound,
+                                    msg: "channel not found".to_string(),
+                                });
+                                return Ok(());
+                            }
+                        }
+                    };
+                    self.hub.close_channel_calls.fetch_add(1, Ordering::SeqCst);
+                    let disconnected = removed
+                        .map(|c| c.peers.into_iter().filter(|p| *p != self.peer_id).count() as u32)
+                        .unwrap_or(0);
+                    let _ = reply_tx.send(ControlMsg::ChannelClosed {
+                        channel_id,
+                        disconnected_peers: disconnected,
                     });
                 }
                 ControlMsg::JoinChannel {
@@ -943,9 +1020,11 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
                 password: Some(Zeroizing::new("chan-pw-77".to_string())),
                 max_peers: 8,
                 chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
             },
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             state_file: state_path.clone(),
+            identity_key_path: None,
         },
     )
     .await
@@ -1170,9 +1249,11 @@ async fn daemon_parallel_15x_agent_burst_and_ipc_token_security() {
                 password: None,
                 max_peers: 8,
                 chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
             },
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             state_file: state_path.clone(),
+            identity_key_path: None,
         },
     )
     .await
@@ -1270,6 +1351,7 @@ async fn stale_daemon_json_auto_recovery_and_stateless_fallback() {
         channel_id: "ch_dead".to_string(),
         nickname_policy: NicknamePolicy::Blind,
         started_at_ms: 1,
+        identity_key_path: None,
     };
     write_state_file(&state_path, &stale).expect("write stale daemon.json");
     assert!(state_path.exists());
@@ -2201,4 +2283,132 @@ async fn default_strict_blind_rejects_hub_visible_and_allow_hub_visible_opts_out
         .await
         .expect("--allow-hub-visible must permit hub_visible Hub");
     assert_eq!(caps.nickname_policy, NicknamePolicy::HubVisible);
+}
+
+// ---------------------------------------------------------------------------
+// FAZ 12 — Ephemeral RAM Identity, Secure Purge, and Daemon Down (`Close` vs `--leave`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ephemeral_identity_zero_disk_footprint_purge_and_daemon_down_leave_vs_close() {
+    use crate::identity_store::{
+        generate_ephemeral_identity_key, load_or_create_identity_key, secure_purge_identity_key,
+    };
+
+    let dir = temp_test_dir("faz12_ephemeral_down_modes");
+
+    // 1. Ephemeral identity creates zero files on disk
+    let eph = generate_ephemeral_identity_key();
+    assert_eq!(eph.public_key().as_bytes().len(), 32);
+    assert_eq!(
+        fs::read_dir(&dir).expect("read dir").count(),
+        0,
+        "ephemeral identity must not write any files to disk"
+    );
+
+    // 2. Persistent identity + secure_purge_identity_key wipes & removes the key file
+    let key_path = dir.join("controller_identity.key");
+    let persisted = load_or_create_identity_key(&key_path).expect("create persistent key");
+    assert!(key_path.exists());
+    let reloaded = load_or_create_identity_key(&key_path).expect("reload persistent key");
+    assert_eq!(persisted.public_key(), reloaded.public_key());
+    assert!(secure_purge_identity_key(&key_path).expect("purge key"));
+    assert!(!key_path.exists(), "purged key file must be removed");
+    assert!(!secure_purge_identity_key(&key_path).expect("idempotent purge"));
+
+    // 3. Daemon default Shutdown sends CloseChannel to Hub (`close_channel_calls == 1`)
+    let hub_a = InMemoryBlindHub::new(NicknamePolicy::Blind);
+    let state_a = dir.join("daemon_close.json");
+    let daemon_a = start_daemon_with_transport(
+        hub_a.connect_peer(true),
+        DaemonStartConfig {
+            endpoint: HubEndpointConfig::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+                "localhost",
+                TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+                None,
+            ),
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: Some(1200),
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_a.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start daemon A");
+
+    let rep_a = daemon_a.status_report().await;
+    assert_eq!(rep_a.session_ttl_secs, Some(1200));
+    assert_eq!(rep_a.identity_mode, "ephemeral");
+    let state_rec_a = read_state_file(&state_a).expect("read state A");
+    let task_a = tokio::spawn(async move { daemon_a.serve().await.expect("serve A") });
+
+    let shut_a = send_ipc_request(state_rec_a.addr, &state_rec_a.ipc_token, IpcCommand::Shutdown)
+        .await
+        .expect("shutdown A");
+    assert!(matches!(shut_a, IpcResponse::ShutdownAck));
+    task_a.await.expect("task A joined");
+    assert!(!state_a.exists());
+    assert_eq!(
+        hub_a.close_channel_calls.load(Ordering::SeqCst),
+        1,
+        "default `down` MUST send CloseChannel to Hub"
+    );
+    assert!(hub_a.channels.lock().expect("ch").is_empty());
+
+    // 4. Daemon `ShutdownLeave` (`down --leave`) stops daemon & removes daemon.json WITHOUT closing Hub channel!
+    let hub_b = InMemoryBlindHub::new(NicknamePolicy::Blind);
+    let state_b = dir.join("daemon_leave.json");
+    let daemon_b = start_daemon_with_transport(
+        hub_b.connect_peer(true),
+        DaemonStartConfig {
+            endpoint: HubEndpointConfig::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+                "localhost",
+                TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+                None,
+            ),
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_b.clone(),
+            identity_key_path: Some(key_path.clone()),
+        },
+    )
+    .await
+    .expect("start daemon B");
+
+    let rep_b = daemon_b.status_report().await;
+    assert_eq!(rep_b.identity_mode, "persistent");
+    let state_rec_b = read_state_file(&state_b).expect("read state B");
+    assert_eq!(state_rec_b.identity_key_path.as_deref(), Some(key_path.as_path()));
+    let task_b = tokio::spawn(async move { daemon_b.serve().await.expect("serve B") });
+
+    let shut_b = send_ipc_request(
+        state_rec_b.addr,
+        &state_rec_b.ipc_token,
+        IpcCommand::ShutdownLeave,
+    )
+    .await
+    .expect("shutdown leave B");
+    assert!(matches!(shut_b, IpcResponse::ShutdownAck));
+    task_b.await.expect("task B joined");
+    assert!(!state_b.exists());
+    assert_eq!(
+        hub_b.close_channel_calls.load(Ordering::SeqCst),
+        0,
+        "`down --leave` MUST NOT send CloseChannel to Hub"
+    );
+    assert_eq!(hub_b.channels.lock().expect("ch").len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

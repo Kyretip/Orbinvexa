@@ -122,6 +122,12 @@ pub struct ChannelHandle {
     pub known_peers: Vec<(PeerId, PeerRole)>,
     /// Peer nicknames known either from Hub (`hub_visible`) or decrypted E2E (`blind`).
     pub peer_nicknames: HashMap<PeerId, String>,
+    /// Opaque 32-byte channel `owner_token` issued only to the channel creator (never serialized).
+    #[serde(skip)]
+    pub owner_token: Option<Zeroizing<[u8; 32]>>,
+    /// Effective Hub-enforced channel TTL in seconds (`None` = unlimited or legacy Hub).
+    #[serde(default)]
+    pub effective_ttl_secs: Option<u64>,
 }
 
 /// Result of a remote E2E command execution (`exec`).

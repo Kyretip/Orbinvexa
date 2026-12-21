@@ -118,6 +118,36 @@ fn control_msg_all_variants_roundtrip() {
             code: ErrorCode::PolicyViolation,
             msg: "strict-blind rejected hub_visible".to_string(),
         },
+        ControlMsg::CreateChannelV2 {
+            password: Some("strong-pw-123456".to_string()),
+            max_peers: 8,
+            chunk_size: 262_144,
+            requested_ttl_secs: Some(1800),
+        },
+        ControlMsg::ChannelCreatedV2 {
+            channel_id: "ch_owner_v2".to_string(),
+            peer_id: 7,
+            max_peers: 8,
+            chunk_size: 262_144,
+            owner_token: [0xAB; 32],
+            effective_ttl_secs: Some(1800),
+        },
+        ControlMsg::CloseChannel {
+            channel_id: "ch_owner_v2".to_string(),
+            owner_token: [0xAB; 32],
+        },
+        ControlMsg::ChannelClosed {
+            channel_id: "ch_owner_v2".to_string(),
+            disconnected_peers: 2,
+        },
+        ControlMsg::ReclaimChannelOwnership {
+            channel_id: "ch_owner_v2".to_string(),
+            owner_token: [0xAB; 32],
+        },
+        ControlMsg::OwnershipReclaimed {
+            channel_id: "ch_owner_v2".to_string(),
+            effective_ttl_secs: Some(1700),
+        },
     ];
 
     for msg in messages {
@@ -125,6 +155,134 @@ fn control_msg_all_variants_roundtrip() {
         let decoded = decode_control(&encoded).expect("decode control");
         assert_eq!(decoded, msg);
     }
+}
+
+#[test]
+fn control_msg_legacy_wire_backward_compat_and_owner_token_redaction() {
+    use bincode::Options;
+
+    #[derive(serde::Serialize)]
+    enum LegacyControlMsg {
+        _ServerCapabilities,
+        _AuthRequest,
+        _AuthResponse,
+        CreateChannel {
+            password: Option<String>,
+            max_peers: u16,
+            chunk_size: u32,
+        },
+        ChannelCreated {
+            channel_id: String,
+            peer_id: u32,
+            max_peers: u16,
+            chunk_size: u32,
+        },
+        JoinChannel {
+            channel_id: String,
+            password: Option<String>,
+            role: PeerRole,
+            nickname: Option<String>,
+        },
+        _PeerJoined,
+        PeerDisconnected {
+            peer_id: u32,
+            reason: String,
+        },
+        Error {
+            code: ErrorCode,
+            msg: String,
+        },
+    }
+
+    let opts = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes();
+
+    let legacy_create = LegacyControlMsg::CreateChannel {
+        password: Some("legacy-secret-1234".to_string()),
+        max_peers: 4,
+        chunk_size: 65_536,
+    };
+    let bytes = opts.serialize(&legacy_create).expect("encode legacy create");
+    assert_eq!(
+        decode_control(&bytes).expect("decode legacy create"),
+        ControlMsg::CreateChannel {
+            password: Some("legacy-secret-1234".to_string()),
+            max_peers: 4,
+            chunk_size: 65_536,
+        }
+    );
+
+    let legacy_created = LegacyControlMsg::ChannelCreated {
+        channel_id: "ch_legacy".to_string(),
+        peer_id: 3,
+        max_peers: 4,
+        chunk_size: 65_536,
+    };
+    let bytes = opts
+        .serialize(&legacy_created)
+        .expect("encode legacy created");
+    assert_eq!(
+        decode_control(&bytes).expect("decode legacy created"),
+        ControlMsg::ChannelCreated {
+            channel_id: "ch_legacy".to_string(),
+            peer_id: 3,
+            max_peers: 4,
+            chunk_size: 65_536,
+        }
+    );
+
+    let legacy_join = LegacyControlMsg::JoinChannel {
+        channel_id: "ch_legacy".to_string(),
+        password: None,
+        role: PeerRole::Node,
+        nickname: None,
+    };
+    let bytes = opts.serialize(&legacy_join).expect("encode legacy join");
+    assert_eq!(
+        decode_control(&bytes).expect("decode legacy join"),
+        ControlMsg::JoinChannel {
+            channel_id: "ch_legacy".to_string(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        }
+    );
+
+    let legacy_disc = LegacyControlMsg::PeerDisconnected {
+        peer_id: 9,
+        reason: "closed".to_string(),
+    };
+    let bytes = opts.serialize(&legacy_disc).expect("encode legacy disc");
+    assert_eq!(
+        decode_control(&bytes).expect("decode legacy disc"),
+        ControlMsg::PeerDisconnected {
+            peer_id: 9,
+            reason: "closed".to_string(),
+        }
+    );
+
+    let legacy_err = LegacyControlMsg::Error {
+        code: ErrorCode::PermissionDenied,
+        msg: "denied".to_string(),
+    };
+    let bytes = opts.serialize(&legacy_err).expect("encode legacy err");
+    assert_eq!(
+        decode_control(&bytes).expect("decode legacy err"),
+        ControlMsg::Error {
+            code: ErrorCode::PermissionDenied,
+            msg: "denied".to_string(),
+        }
+    );
+
+    // Ensure Debug output redacts owner_token material completely.
+    let close_msg = ControlMsg::CloseChannel {
+        channel_id: "ch_secret".to_string(),
+        owner_token: [0x5A; 32],
+    };
+    let dbg = format!("{close_msg:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("90"));
 }
 
 #[test]

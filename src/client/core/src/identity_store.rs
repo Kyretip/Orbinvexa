@@ -130,6 +130,37 @@ pub fn load_or_create_identity_key(path: &Path) -> Result<IdentityKeyPair, Clien
     Ok(keypair)
 }
 
+/// Generates a RAM-only ephemeral Ed25519 [`IdentityKeyPair`] without touching the filesystem.
+///
+/// Default mode for `orbinvexa up` / `create-channel` (Phase 12): scrubbed automatically from RAM
+/// via `ZeroizeOnDrop` on exit, leaving zero key artifacts on disk.
+#[inline]
+pub fn generate_ephemeral_identity_key() -> IdentityKeyPair {
+    IdentityKeyPair::generate()
+}
+
+/// Securely overwrites an on-disk `controller_identity.key` file with `0x00` bytes and removes it.
+///
+/// Returns `Ok(true)` if the file existed and was purged, or `Ok(false)` if no file was present.
+pub fn secure_purge_identity_key(path: &Path) -> Result<bool, ClientError> {
+    use std::io::Write;
+
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let len = std::fs::metadata(path)
+        .map(|m| (m.len() as usize).clamp(64, 4096))
+        .unwrap_or(64);
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let zeros = vec![0u8; len];
+        let _ = f.write_all(&zeros);
+        let _ = f.sync_all();
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 /// Extracts canonical 32-byte Hub TLS pin digest used to bind `HandshakeInitV2` / `HandshakeAckV2`.
 pub fn resolve_hub_pin_bytes(pin_mode: &TlsPinMode, peer_cert_sha256_hex: Option<&str>) -> [u8; 32] {
     match pin_mode {

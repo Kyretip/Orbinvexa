@@ -108,6 +108,22 @@ struct CliArgs {
     /// Maximum concurrent Argon2id KDF verifications/hashes (default: available_parallelism.clamp(1, 4).min(2)).
     #[arg(long, env = "ORBINVEXA_MAX_CONCURRENT_KDF")]
     max_concurrent_kdf: Option<usize>,
+
+    /// Default channel lifetime (TTL) in seconds when omitted by creator (default: 3600 = 1h).
+    #[arg(long, env = "ORBINVEXA_DEFAULT_CHANNEL_TTL_SECS")]
+    default_channel_ttl_secs: Option<u64>,
+
+    /// Maximum allowed channel lifetime (TTL) in seconds (default: 86400 = 24h; 0 = unlimited opt-in).
+    #[arg(long, env = "ORBINVEXA_MAX_CHANNEL_TTL_SECS")]
+    max_channel_ttl_secs: Option<u64>,
+
+    /// Grace timeout in seconds after unexpected Master disconnect before closing channel (default: 180; 0 = immediate).
+    #[arg(long, env = "ORBINVEXA_MASTER_GRACE_TIMEOUT_SECS")]
+    master_grace_timeout_secs: Option<u64>,
+
+    /// Reject channel creation without a channel password when true (default: false).
+    #[arg(long, env = "ORBINVEXA_REQUIRE_CHANNEL_PASSWORD")]
+    require_channel_password: Option<bool>,
 }
 
 impl Drop for CliArgs {
@@ -170,6 +186,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             evict_idle_under_pressure: args.evict_idle_under_pressure,
             bulk_cap_mbps: args.bulk_cap_mbps,
             max_concurrent_kdf: args.max_concurrent_kdf,
+            default_channel_ttl_secs: args.default_channel_ttl_secs,
+            max_channel_ttl_secs: args.max_channel_ttl_secs,
+            master_grace_timeout_secs: args.master_grace_timeout_secs,
+            require_channel_password: args.require_channel_password,
         },
         hasher.as_ref(),
     )?;
@@ -229,6 +249,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| "none".to_string()),
         hub_config.evict_idle_under_pressure
     );
+    println!(
+        " Lifecycle   : default_ttl={}s | max_ttl={} | master_grace={}s | require_ch_pw={}",
+        hub_config.default_channel_ttl_secs,
+        if hub_config.max_channel_ttl_secs == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{}s", hub_config.max_channel_ttl_secs)
+        },
+        hub_config.master_grace_timeout_secs,
+        hub_config.require_channel_password
+    );
     if hub_config.local_open {
         println!(" [WARNING]   : --local-open ACTIVE (Host Auth & Hub Auth DISABLED — trusted LAN only!)");
     }
@@ -246,8 +277,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("Ctrl-C received; shutting down orbinvexa-hub");
+        _ = wait_termination_signal() => {
+            info!("termination signal received; shutting down orbinvexa-hub");
             let _ = shutdown_tx.send(true);
         }
         _ = shutdown_rx.changed() => {}
@@ -256,4 +287,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     quic_server.shutdown();
     console_handle.abort();
     Ok(())
+}
+
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

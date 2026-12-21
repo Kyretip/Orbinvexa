@@ -24,8 +24,8 @@ pub mod transfer;
 pub use adapters::HubRelayTransport;
 pub use client::{HUB_VISIBLE_SECURITY_NOTICE, OrbinvexaClient};
 pub use config::{
-    ClientCliOverrides, ClientConfigSection, ClientFileConfig, ResolvedClientSettings,
-    resolve_client_settings,
+    ClientCliOverrides, ClientConfigSection, ClientFileConfig, DEFAULT_NODE_IDLE_TIMEOUT_SECS,
+    DEFAULT_NODE_TTL_SECS, ResolvedClientSettings, resolve_client_settings,
 };
 pub use domain::{
     ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig,
@@ -33,8 +33,8 @@ pub use domain::{
 };
 pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
 pub use identity_store::{
-    IDENTITY_KEY_ENV, load_or_create_identity_key, resolve_hub_pin_bytes,
-    resolve_identity_key_path,
+    IDENTITY_KEY_ENV, generate_ephemeral_identity_key, load_or_create_identity_key,
+    resolve_hub_pin_bytes, resolve_identity_key_path, secure_purge_identity_key,
 };
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
 pub use session::{E2eStreamSession, HandshakeContext};

@@ -19,6 +19,10 @@ pub const DEFAULT_HUB_ADDR: &str = "127.0.0.1:4433";
 pub const DEFAULT_SERVER_NAME: &str = "localhost";
 /// Default node discovery wait timeout in seconds.
 pub const DEFAULT_WAIT_SECS: u64 = 10;
+/// Default maximum session lifetime (TTL) for `orbinvexa-node` in seconds (1 hour).
+pub const DEFAULT_NODE_TTL_SECS: u64 = 3600;
+/// Default idle inactivity timeout for `orbinvexa-node` in seconds (15 minutes).
+pub const DEFAULT_NODE_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// Selects which optional sub-section of a unified `orbin.yaml` to merge on top of top-level keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,8 @@ pub struct ClientFileConfig {
     pub identity_key_path: Option<PathBuf>,
     pub chunk_size: Option<usize>,
     pub wait_secs: Option<u64>,
+    pub node_ttl_secs: Option<u64>,
+    pub node_idle_timeout_secs: Option<u64>,
 }
 
 impl Drop for ClientFileConfig {
@@ -173,6 +179,12 @@ impl ClientFileConfig {
         if other.wait_secs.is_some() {
             self.wait_secs = other.wait_secs;
         }
+        if other.node_ttl_secs.is_some() {
+            self.node_ttl_secs = other.node_ttl_secs;
+        }
+        if other.node_idle_timeout_secs.is_some() {
+            self.node_idle_timeout_secs = other.node_idle_timeout_secs;
+        }
     }
 }
 
@@ -202,6 +214,8 @@ pub struct ClientCliOverrides {
     pub allow_unpinned_controller: bool,
     pub chunk_size: Option<usize>,
     pub wait_secs: Option<u64>,
+    pub node_ttl_secs: Option<u64>,
+    pub node_idle_timeout_secs: Option<u64>,
 }
 
 impl Drop for ClientCliOverrides {
@@ -239,6 +253,8 @@ pub struct ResolvedClientSettings {
     pub allow_unpinned_controller: bool,
     pub chunk_size: usize,
     pub wait_secs: u64,
+    pub node_ttl_secs: u64,
+    pub node_idle_timeout_secs: u64,
 }
 
 impl ResolvedClientSettings {
@@ -388,6 +404,14 @@ pub fn resolve_client_settings(
         .unwrap_or(DEFAULT_TRANSFER_CHUNK_SIZE)
         .max(1024);
     let wait_secs = cli.wait_secs.or(f.wait_secs).unwrap_or(DEFAULT_WAIT_SECS);
+    let node_ttl_secs = cli
+        .node_ttl_secs
+        .or(f.node_ttl_secs)
+        .unwrap_or(DEFAULT_NODE_TTL_SECS);
+    let node_idle_timeout_secs = cli
+        .node_idle_timeout_secs
+        .or(f.node_idle_timeout_secs)
+        .unwrap_or(DEFAULT_NODE_IDLE_TIMEOUT_SECS);
 
     Ok(ResolvedClientSettings {
         hub,
@@ -405,5 +429,7 @@ pub fn resolve_client_settings(
         allow_unpinned_controller,
         chunk_size,
         wait_secs,
+        node_ttl_secs,
+        node_idle_timeout_secs,
     })
 }

@@ -79,6 +79,14 @@ struct CliArgs {
     /// Chunk size in bytes for E2E file transfers (default: 262144 = 256 KiB).
     #[arg(long)]
     chunk_size: Option<usize>,
+
+    /// Maximum local Node session lifetime in seconds (default: 3600 = 1h; 0 = unlimited with security warning).
+    #[arg(long, env = "ORBINVEXA_NODE_TTL_SECS")]
+    ttl: Option<u64>,
+
+    /// Maximum local idle inactivity timeout in seconds with zero E2E streams (default: 900 = 15m; 0 = disabled with security warning).
+    #[arg(long, env = "ORBINVEXA_NODE_IDLE_TIMEOUT_SECS")]
+    idle_timeout: Option<u64>,
 }
 
 impl Drop for CliArgs {
@@ -143,6 +151,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_unpinned_controller: args.allow_unpinned_controller,
             chunk_size: args.chunk_size,
             wait_secs: None,
+            node_ttl_secs: args.ttl,
+            node_idle_timeout_secs: args.idle_timeout,
         },
     )?;
 
@@ -166,16 +176,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         expected_controller_key: resolved.controller_public_key,
         node_identity: None,
         allow_unpinned_controller: resolved.allow_unpinned_controller,
+        ttl: if resolved.node_ttl_secs == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(resolved.node_ttl_secs))
+        },
+        idle_timeout: if resolved.node_idle_timeout_secs == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                resolved.node_idle_timeout_secs,
+            ))
+        },
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("Ctrl-C received; shutting down orbinvexa-node");
-            let _ = shutdown_tx.send(true);
-        }
+        wait_termination_signal().await;
+        info!("termination signal received; shutting down orbinvexa-node");
+        let _ = shutdown_tx.send(true);
     });
 
     run_node(node_cfg, shutdown_rx).await?;
     Ok(())
+}
+
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

@@ -10,20 +10,20 @@ use orbinvexa_client_core::daemon::{
 use orbinvexa_client_core::{
     ClientCliOverrides, ClientConfigSection, ClientError, ClientFileConfig,
     DEFAULT_TRANSFER_CHUNK_SIZE, IDENTITY_KEY_ENV, OrbinvexaClient, ResolvedClientSettings,
-    TlsPinMode, load_or_create_identity_key, resolve_client_settings, resolve_identity_key_path,
+    TlsPinMode, resolve_client_settings,
 };
 use proto::{InviteKey, PeerId, PeerRole, PinKind, ShellType};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 use crate::daemon_cmd::{
-    UpParams, absolutize_local_path, execute_via_daemon, handle_down, handle_hidden_daemon_serve,
-    handle_status, handle_up, make_ipc_exec,
+    NO_CHANNEL_PASSWORD_NOTICE, UpParams, absolutize_local_path, execute_via_daemon, handle_down,
+    handle_hidden_daemon_serve, handle_status, handle_up, make_ipc_exec,
+    resolve_controller_identity,
 };
 use crate::output::AgentJsonOutput;
 
@@ -113,8 +113,13 @@ struct Cli {
     allow_hub_visible: bool,
 
     /// Path to persistent Controller Ed25519 identity key (`controller_identity.key`).
+    /// When omitted (and `--persist-identity` is not set), Controller generates a RAM-only ephemeral key.
     #[arg(long, global = true, env = IDENTITY_KEY_ENV)]
     identity_key: Option<PathBuf>,
+
+    /// Opt in to persisting the Controller Ed25519 identity key on disk (`controller_identity.key`) instead of RAM-only ephemeral mode.
+    #[arg(long, global = true, default_value_t = false)]
+    persist_identity: bool,
 
     /// Wait timeout in seconds when discovering a Node peer in the channel (default: 10).
     #[arg(long, global = true)]
@@ -155,7 +160,7 @@ impl Drop for Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start persistent background client daemon maintaining a single multiplexed QUIC Hub connection.
+    /// Start client daemon maintaining a single multiplexed QUIC Hub connection (foreground by default; pass `-d`/`--detach` for background).
     Up {
         /// Allocate a brand-new channel on `orbinvexa-hub` instead of joining an existing channel.
         #[arg(long, default_value_t = false)]
@@ -165,6 +170,14 @@ enum Commands {
         #[arg(long)]
         channel_password: Option<String>,
 
+        /// Opt in to creating a channel without a password (local/dev use; rejected if Hub sets `require_channel_password: true`).
+        #[arg(long, default_value_t = false, conflicts_with = "channel_password")]
+        no_channel_password: bool,
+
+        /// Requested Hub channel lifetime (TTL) in seconds (clamped by Hub `max_channel_ttl_secs`).
+        #[arg(long)]
+        session_ttl: Option<u64>,
+
         /// Maximum peers allowed when `--create-channel` is used (default: 2).
         #[arg(long, default_value_t = 2)]
         max_peers: u16,
@@ -173,7 +186,11 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_TRANSFER_CHUNK_SIZE as u32)]
         chunk_size: u32,
 
-        /// Run the daemon in the foreground terminal instead of spawning a detached background process.
+        /// Detach and run the daemon in the background instead of the foreground terminal.
+        #[arg(short = 'd', long, default_value_t = false)]
+        detach: bool,
+
+        /// Run the daemon in the foreground terminal (now default; retained for compatibility).
         #[arg(long, default_value_t = false)]
         foreground: bool,
 
@@ -185,14 +202,28 @@ enum Commands {
     /// Query active background daemon status, Hub/channel details, uptime, and connected Nodes.
     Status,
 
-    /// Gracefully stop the active background daemon, close the QUIC connection, and remove `daemon.json`.
-    Down,
+    /// Stop the active daemon, close the owned Hub channel by default, and remove `daemon.json`.
+    Down {
+        /// Stop local daemon and delete `daemon.json` WITHOUT closing the Hub channel (falls back to Hub grace/TTL).
+        #[arg(long, default_value_t = false)]
+        leave: bool,
+
+        /// Also overwrite (`0x00`) and delete any persisted `controller_identity.key` file from disk.
+        #[arg(long, default_value_t = false)]
+        purge: bool,
+    },
 
     /// Internal hidden entrypoint for the detached background daemon process.
     #[command(name = "__daemon-serve", hide = true)]
     DaemonServe {
         #[arg(long, default_value_t = false)]
         create_channel: bool,
+
+        #[arg(long, default_value_t = false)]
+        no_channel_password: bool,
+
+        #[arg(long)]
+        session_ttl: Option<u64>,
 
         #[arg(long, default_value_t = 2)]
         max_peers: u16,
@@ -206,6 +237,14 @@ enum Commands {
         /// Optional password hashed via Argon2id on the Hub.
         #[arg(long)]
         channel_password: Option<String>,
+
+        /// Opt in to creating a channel without a password (rejected if Hub sets `require_channel_password: true`).
+        #[arg(long, default_value_t = false, conflicts_with = "channel_password")]
+        no_channel_password: bool,
+
+        /// Requested Hub channel lifetime (TTL) in seconds (clamped by Hub `max_channel_ttl_secs`).
+        #[arg(long)]
+        session_ttl: Option<u64>,
 
         /// Maximum peers allowed in the channel (e.g. 2 for 1v1 lock).
         #[arg(long, default_value_t = 2)]
@@ -310,17 +349,29 @@ async fn main() -> ExitCode {
     // Hidden detached daemon worker handles its own lifecycle silently.
     if let Commands::DaemonServe {
         create_channel,
+        no_channel_password,
+        session_ttl,
         max_peers,
         chunk_size,
     } = &cli.command
     {
-        let (create_channel, max_peers, chunk_size) = (*create_channel, *max_peers, *chunk_size);
+        let (create_channel, no_channel_password, session_ttl, max_peers, chunk_size) = (
+            *create_channel,
+            *no_channel_password,
+            *session_ttl,
+            *max_peers,
+            *chunk_size,
+        );
+        let persist_identity = cli.persist_identity;
         let resolved = load_and_resolve_settings(&cli);
         return match handle_hidden_daemon_serve(
             resolved,
             create_channel,
+            no_channel_password,
+            session_ttl,
             max_peers,
             chunk_size,
+            persist_identity,
             cli.state_file.take(),
         )
         .await
@@ -408,6 +459,8 @@ fn load_and_resolve_settings(cli: &Cli) -> Result<ResolvedClientSettings, Client
             allow_unpinned_controller: false,
             chunk_size: None,
             wait_secs: cli.wait_secs,
+            node_ttl_secs: None,
+            node_idle_timeout_secs: None,
         },
     )
 }
@@ -420,8 +473,11 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
         Commands::Up {
             create_channel,
             channel_password,
+            no_channel_password,
+            session_ttl,
             max_peers,
             chunk_size,
+            detach,
             foreground,
             startup_timeout_secs,
         } => {
@@ -431,9 +487,13 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 UpParams {
                     create_channel: *create_channel,
                     channel_password: channel_password.clone(),
+                    no_channel_password: *no_channel_password,
+                    session_ttl_secs: *session_ttl,
                     max_peers: *max_peers,
                     chunk_size: *chunk_size,
+                    detach: *detach,
                     foreground: *foreground,
+                    persist_identity: cli.persist_identity,
                     startup_timeout_secs: *startup_timeout_secs,
                     json_mode: cli.json,
                     config_path: cli.config.clone(),
@@ -446,8 +506,15 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
         Commands::Status => {
             return handle_status(cli.state_file.as_deref(), started).await;
         }
-        Commands::Down => {
-            return handle_down(cli.state_file.as_deref(), started).await;
+        Commands::Down { leave, purge } => {
+            return handle_down(
+                cli.state_file.as_deref(),
+                *leave,
+                *purge,
+                cli.identity_key.as_deref(),
+                started,
+            )
+            .await;
         }
         Commands::DaemonServe { .. } => unreachable!("handled in main"),
         _ => {}
@@ -581,8 +648,15 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
 
     // 3. Stateless Direct QUIC Connection Mode (100% backward-compatible fallback)
     let resolved = load_and_resolve_settings(&cli)?;
-    let id_path = resolve_identity_key_path(resolved.identity_key_path.as_deref());
-    let controller_identity = Arc::new(load_or_create_identity_key(&id_path)?);
+    let (controller_identity, persisted_id_path) = resolve_controller_identity(
+        cli.persist_identity,
+        resolved.identity_key_path.as_deref(),
+    )?;
+    let identity_mode = if persisted_id_path.is_some() {
+        "persistent"
+    } else {
+        "ephemeral"
+    };
     let mut client = OrbinvexaClient::connect_hub(
         resolved
             .to_endpoint_config()
@@ -594,34 +668,51 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     let outcome = match command {
         Commands::CreateChannel {
             channel_password,
+            no_channel_password,
+            session_ttl,
             max_peers,
             chunk_size,
             hold,
         } => {
-            // Zero-config strong channel password: auto-generate 128-bit password if omitted.
-            let pw = channel_password
-                .or_else(|| resolved.password.as_ref().map(|p| p.as_str().to_string()))
-                .unwrap_or_else(|| crypto::generate_strong_password().as_str().to_string());
+            let pw = if no_channel_password {
+                None
+            } else {
+                // Zero-config strong channel password: auto-generate 128-bit password if omitted.
+                Some(
+                    channel_password
+                        .or_else(|| resolved.password.as_ref().map(|p| p.as_str().to_string()))
+                        .unwrap_or_else(|| crypto::generate_strong_password().as_str().to_string()),
+                )
+            };
             let handle = client
-                .create_channel(Some(pw.clone()), max_peers, chunk_size)
+                .create_channel_with_ttl(pw.clone(), max_peers, chunk_size, session_ttl)
                 .await?;
+            if no_channel_password {
+                eprintln!("{NO_CHANNEL_PASSWORD_NOTICE}");
+            }
 
+            let ttl_str = match handle.effective_ttl_secs {
+                Some(secs) => format!("{secs}s"),
+                None => "unlimited".to_string(),
+            };
             let invite_line =
-                build_invite_key_line(&resolved, &client, &handle.channel_id, Some(pw));
+                build_invite_key_line(&resolved, &client, &handle.channel_id, pw);
             let summary = match invite_line {
                 Some(line) => format!(
-                    "channel_id={} peer_id={} max_peers={} chunk_size={}\n{line}",
+                    "channel_id={} peer_id={} max_peers={} chunk_size={} session_ttl={} identity={identity_mode}\n{line}",
                     handle.channel_id,
                     handle.self_peer_id.as_u32(),
                     handle.max_peers,
-                    handle.chunk_size
+                    handle.chunk_size,
+                    ttl_str
                 ),
                 None => format!(
-                    "channel_id={} peer_id={} max_peers={} chunk_size={}",
+                    "channel_id={} peer_id={} max_peers={} chunk_size={} session_ttl={} identity={identity_mode}",
                     handle.channel_id,
                     handle.self_peer_id.as_u32(),
                     handle.max_peers,
-                    handle.chunk_size
+                    handle.chunk_size,
+                    ttl_str
                 ),
             };
             let out = AgentJsonOutput::success(
@@ -638,6 +729,9 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 }
                 let _ = std::io::stdout().flush();
                 let _ = tokio::signal::ctrl_c().await;
+                if let Some(ref owner_tok) = handle.owner_token {
+                    let _ = client.close_channel(&handle.channel_id, **owner_tok).await;
+                }
                 client.close();
                 return Ok(AgentJsonOutput::success(
                     String::new(),
@@ -784,7 +878,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
         }
         Commands::Up { .. }
         | Commands::Status
-        | Commands::Down
+        | Commands::Down { .. }
         | Commands::DaemonServe { .. } => unreachable!(),
     };
 
@@ -912,29 +1006,37 @@ mod tests {
         assert_eq!(zero_exec.node.as_deref(), Some("worker-01"));
         assert!(zero_exec.channel.is_none());
 
-        // `up --create-channel`
+        // `up --create-channel` (foreground by default; `-d`/`--detach` opt-in; `--no-channel-password`; `--session-ttl`)
         let up_cmd = Cli::try_parse_from([
             "orbinvexa",
             "--state-file",
             "tmp_daemon.json",
             "up",
             "--create-channel",
+            "--no-channel-password",
+            "--session-ttl",
+            "1800",
+            "-d",
             "--max-peers",
             "8",
         ])
         .expect("parse up");
         assert_eq!(up_cmd.state_file, Some(PathBuf::from("tmp_daemon.json")));
+        assert!(!up_cmd.persist_identity);
         assert!(matches!(
             up_cmd.command,
             Commands::Up {
                 create_channel: true,
+                no_channel_password: true,
+                session_ttl: Some(1800),
                 max_peers: 8,
+                detach: true,
                 foreground: false,
                 ..
             }
         ));
 
-        // `status` and `down`
+        // `status` and `down` (`--leave`, `--purge`)
         assert!(matches!(
             Cli::try_parse_from(["orbinvexa", "status", "--json"])
                 .expect("status")
@@ -945,7 +1047,19 @@ mod tests {
             Cli::try_parse_from(["orbinvexa", "down"])
                 .expect("down")
                 .command,
-            Commands::Down
+            Commands::Down {
+                leave: false,
+                purge: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["orbinvexa", "down", "--leave", "--purge"])
+                .expect("down --leave --purge")
+                .command,
+            Commands::Down {
+                leave: true,
+                purge: true
+            }
         ));
 
         // `push --no-compress` and `pull --no-compress`
@@ -997,6 +1111,7 @@ mod tests {
             channel_id: "ch_stale".to_string(),
             nickname_policy: proto::NicknamePolicy::Blind,
             started_at_ms: 1,
+            identity_key_path: None,
         };
         orbinvexa_client_core::daemon::write_state_file(&state_path, &stale)
             .expect("write stale");
@@ -1027,5 +1142,48 @@ mod tests {
         let down_out = run_cli(down_cli).await.expect("down ok");
         assert!(down_out.ok);
         assert!(down_out.stdout.contains("daemon=already_stopped"));
+    }
+
+    #[tokio::test]
+    async fn cli_ephemeral_identity_and_down_purge_cleanup() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "orbinvexa_cli_faz12_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let state_path = tmp_dir.join("daemon.json");
+        let id_key_path = tmp_dir.join("controller_identity.key");
+
+        // 1. Default resolve_controller_identity (persist=false, explicit=None) creates NO file on disk
+        let (_eph_kp, eph_path) = resolve_controller_identity(false, None).expect("ephemeral");
+        assert!(eph_path.is_none());
+
+        // 2. Explicit --persist-identity / --identity-key writes file, and `down --purge` removes it
+        let (_pers_kp, pers_path) =
+            resolve_controller_identity(true, Some(&id_key_path)).expect("persistent");
+        assert_eq!(pers_path.as_deref(), Some(id_key_path.as_path()));
+        assert!(id_key_path.exists());
+
+        let down_purge_cli = Cli::try_parse_from([
+            "orbinvexa",
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--identity-key",
+            id_key_path.to_str().unwrap(),
+            "down",
+            "--purge",
+            "--json",
+        ])
+        .expect("parse down --purge");
+        let purge_out = run_cli(down_purge_cli).await.expect("down --purge ok");
+        assert!(purge_out.ok);
+        assert!(purge_out.stdout.contains("purged_identity=true"));
+        assert!(!id_key_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
