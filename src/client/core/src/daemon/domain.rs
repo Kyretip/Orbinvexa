@@ -1,0 +1,218 @@
+//! Domain types for the `orbinvexa` persistent background daemon and local Loopback IPC.
+
+use proto::{ErrorCode, FsEntry, NicknamePolicy, ShellType};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::domain::{ExecResult, TransferReport};
+use crate::error::ClientError;
+
+/// Cryptographically random 32-byte (64-hex-char) local IPC bearer token.
+///
+/// Protected in memory via `ZeroizeOnDrop` and verified exclusively with
+/// `subtle::ConstantTimeEq` to prevent timing side-channels on shared hosts.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct IpcAuthToken(String);
+
+impl IpcAuthToken {
+    /// Generates a fresh 32-byte (256-bit) cryptographically secure hex IPC token.
+    pub fn generate() -> Self {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let mut hex = String::with_capacity(64);
+        for b in raw {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        raw.zeroize();
+        Self(hex)
+    }
+
+    /// Wraps an existing hex token read from `daemon.json`.
+    pub fn from_existing(raw: String) -> Result<Self, ClientError> {
+        let trimmed = raw.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ClientError::InvalidArgument(
+                "daemon IPC token must be a 64-character hex string".to_string(),
+            ));
+        }
+        Ok(Self(trimmed.to_ascii_lowercase()))
+    }
+
+    /// Exposes the token string solely for writing `daemon.json` or building an IPC frame.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Verifies a candidate token in constant time (`subtle::ConstantTimeEq`).
+    pub fn verify(&self, candidate: &str) -> bool {
+        let expected = self.0.as_bytes();
+        let actual = candidate.as_bytes();
+        if expected.len() != actual.len() {
+            return false;
+        }
+        bool::from(expected.ct_eq(actual))
+    }
+}
+
+impl fmt::Debug for IpcAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IpcAuthToken([REDACTED])")
+    }
+}
+
+/// On-disk JSON representation of a running `orbinvexa` background daemon (`daemon.json`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DaemonStateFile {
+    pub pid: u32,
+    pub addr: SocketAddr,
+    pub ipc_token: String,
+    pub hub: String,
+    pub channel_id: String,
+    pub nickname_policy: NicknamePolicy,
+    pub started_at_ms: u64,
+}
+
+impl Drop for DaemonStateFile {
+    fn drop(&mut self) {
+        self.ipc_token.zeroize();
+    }
+}
+
+impl fmt::Debug for DaemonStateFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonStateFile")
+            .field("pid", &self.pid)
+            .field("addr", &self.addr)
+            .field("ipc_token", &"[REDACTED]")
+            .field("hub", &self.hub)
+            .field("channel_id", &self.channel_id)
+            .field("nickname_policy", &self.nickname_policy)
+            .field("started_at_ms", &self.started_at_ms)
+            .finish()
+    }
+}
+
+/// Active `PeerRole::Node` tracked live by the persistent background daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedNodeInfo {
+    pub peer_id: u32,
+    pub nickname: Option<String>,
+    pub join_order: u64,
+}
+
+/// Live status snapshot returned by `orbinvexa status` and `orbinvexa up`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatusReport {
+    pub pid: u32,
+    pub addr: SocketAddr,
+    pub hub: String,
+    pub channel_id: String,
+    pub self_peer_id: u32,
+    pub nickname_policy: NicknamePolicy,
+    pub started_at_ms: u64,
+    pub uptime_ms: u64,
+    pub invite_key: Option<String>,
+    pub nodes: Vec<ConnectedNodeInfo>,
+}
+
+/// Authenticated envelope sent over local `127.0.0.1:<port>` TCP IPC.
+#[derive(Serialize, Deserialize)]
+pub struct AuthenticatedIpcRequest {
+    pub ipc_token: String,
+    pub command: IpcCommand,
+}
+
+impl Drop for AuthenticatedIpcRequest {
+    fn drop(&mut self) {
+        self.ipc_token.zeroize();
+    }
+}
+
+/// Local IPC command dispatched by thin `orbinvexa` CLI invocations to the running daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcCommand {
+    /// Lightweight liveness probe used to detect stale `daemon.json` files.
+    Ping,
+    /// Query live Hub/channel/node status.
+    Status,
+    /// Gracefully close persistent QUIC connection, delete `daemon.json`, and exit.
+    Shutdown,
+    /// Execute a command on a target Node over a fresh multiplexed QUIC + Double Ratchet stream.
+    Exec {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        shell: ShellType,
+        command: String,
+    },
+    /// List directory entries on a target Node.
+    FsList {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        path: String,
+    },
+    /// Read file slice from a target Node.
+    FsRead {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        path: String,
+        offset: u64,
+        max_bytes: u32,
+    },
+    /// Write file bytes to a target Node.
+    FsWrite {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        path: String,
+        data: Vec<u8>,
+        append: bool,
+    },
+    /// Download file from a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
+    Pull {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    /// Upload file to a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
+    Push {
+        peer: Option<u32>,
+        node: Option<String>,
+        wait_secs: u64,
+        local_path: PathBuf,
+        remote_path: String,
+        chunk_size: Option<usize>,
+    },
+}
+
+/// Response returned by the daemon over local Loopback IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Pong,
+    Status(DaemonStatusReport),
+    ShutdownAck,
+    Exec(ExecResult),
+    FsList(Vec<FsEntry>),
+    FsRead { data: Vec<u8>, eof: bool },
+    FsWrite { bytes_written: u64 },
+    Transfer(TransferReport),
+    Error { code: ErrorCode, msg: String },
+}
+
+/// Startup handshake result delivered over ephemeral loopback socket from detached `__daemon-serve` to `orbinvexa up`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DaemonBootResult {
+    Ready(DaemonStatusReport),
+    Failed { code: ErrorCode, msg: String },
+}
