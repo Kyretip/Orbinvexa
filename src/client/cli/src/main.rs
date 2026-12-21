@@ -9,15 +9,17 @@ use orbinvexa_client_core::daemon::{
 };
 use orbinvexa_client_core::{
     ClientCliOverrides, ClientConfigSection, ClientError, ClientFileConfig,
-    DEFAULT_TRANSFER_CHUNK_SIZE, OrbinvexaClient, ResolvedClientSettings, TlsPinMode,
-    resolve_client_settings,
+    DEFAULT_TRANSFER_CHUNK_SIZE, IDENTITY_KEY_ENV, OrbinvexaClient, ResolvedClientSettings,
+    TlsPinMode, load_or_create_identity_key, resolve_client_settings, resolve_identity_key_path,
 };
 use proto::{InviteKey, PeerId, PeerRole, PinKind, ShellType};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 use crate::daemon_cmd::{
     UpParams, absolutize_local_path, execute_via_daemon, handle_down, handle_hidden_daemon_serve,
@@ -102,9 +104,17 @@ struct Cli {
     #[arg(long, global = true)]
     node: Option<String>,
 
-    /// Reject connecting to any Hub advertising `nickname_policy=hub_visible` (`PolicyViolation`).
+    /// Enforce strict zero-trust blind mode (now enabled by default; retained for compatibility).
     #[arg(long, global = true, default_value_t = false, env = "ORBINVEXA_STRICT_BLIND")]
     strict_blind: bool,
+
+    /// Explicitly opt out of default `strict_blind` and allow connecting to `hub_visible` Hubs.
+    #[arg(long, global = true, default_value_t = false)]
+    allow_hub_visible: bool,
+
+    /// Path to persistent Controller Ed25519 identity key (`controller_identity.key`).
+    #[arg(long, global = true, env = IDENTITY_KEY_ENV)]
+    identity_key: Option<PathBuf>,
 
     /// Wait timeout in seconds when discovering a Node peer in the channel (default: 10).
     #[arg(long, global = true)]
@@ -124,6 +134,23 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.key {
+            k.zeroize();
+        }
+        if let Some(ref mut t) = self.token {
+            t.zeroize();
+        }
+        if let Some(ref mut p) = self.hub_password {
+            p.zeroize();
+        }
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,7 +301,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    crypto::harden_process_memory();
+
+    let mut cli = Cli::parse();
     let json_mode = cli.json;
     let started = Instant::now();
 
@@ -283,15 +312,16 @@ async fn main() -> ExitCode {
         create_channel,
         max_peers,
         chunk_size,
-    } = cli.command
+    } = &cli.command
     {
+        let (create_channel, max_peers, chunk_size) = (*create_channel, *max_peers, *chunk_size);
         let resolved = load_and_resolve_settings(&cli);
         return match handle_hidden_daemon_serve(
             resolved,
             create_channel,
             max_peers,
             chunk_size,
-            cli.state_file,
+            cli.state_file.take(),
         )
         .await
         {
@@ -372,13 +402,17 @@ fn load_and_resolve_settings(cli: &Cli) -> Result<ResolvedClientSettings, Client
             name: None,
             node: cli.node.clone(),
             strict_blind: cli.strict_blind,
+            allow_hub_visible: cli.allow_hub_visible,
+            controller_pubkey: None,
+            identity_key_path: cli.identity_key.clone(),
+            allow_unpinned_controller: false,
             chunk_size: None,
             wait_secs: cli.wait_secs,
         },
     )
 }
 
-async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
+async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     let started = Instant::now();
 
     // 1. Daemon lifecycle management commands (`up`, `status`, `down`)
@@ -434,7 +468,8 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 .or_else(|| file_cfg.as_ref().and_then(|f| f.wait_secs))
                 .unwrap_or(10);
 
-            return match cli.command {
+            let daemon_cmd = std::mem::replace(&mut cli.command, Commands::Status);
+            return match daemon_cmd {
                 Commands::Exec { shell, command } => {
                     let ipc_cmd =
                         make_ipc_exec(cli.peer, target_node, wait_secs, shell.into(), command);
@@ -546,22 +581,33 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
 
     // 3. Stateless Direct QUIC Connection Mode (100% backward-compatible fallback)
     let resolved = load_and_resolve_settings(&cli)?;
-    let mut client = OrbinvexaClient::connect_hub(resolved.to_endpoint_config()).await?;
+    let id_path = resolve_identity_key_path(resolved.identity_key_path.as_deref());
+    let controller_identity = Arc::new(load_or_create_identity_key(&id_path)?);
+    let mut client = OrbinvexaClient::connect_hub(
+        resolved
+            .to_endpoint_config()
+            .with_controller_identity(controller_identity),
+    )
+    .await?;
 
-    let outcome = match cli.command {
+    let command = std::mem::replace(&mut cli.command, Commands::Status);
+    let outcome = match command {
         Commands::CreateChannel {
             channel_password,
             max_peers,
             chunk_size,
             hold,
         } => {
+            // Zero-config strong channel password: auto-generate 128-bit password if omitted.
             let pw = channel_password
-                .or_else(|| resolved.password.as_ref().map(|p| p.as_str().to_string()));
+                .or_else(|| resolved.password.as_ref().map(|p| p.as_str().to_string()))
+                .unwrap_or_else(|| crypto::generate_strong_password().as_str().to_string());
             let handle = client
-                .create_channel(pw.clone(), max_peers, chunk_size)
+                .create_channel(Some(pw.clone()), max_peers, chunk_size)
                 .await?;
 
-            let invite_line = build_invite_key_line(&resolved, &client, &handle.channel_id, pw);
+            let invite_line =
+                build_invite_key_line(&resolved, &client, &handle.channel_id, Some(pw));
             let summary = match invite_line {
                 Some(line) => format!(
                     "channel_id={} peer_id={} max_peers={} chunk_size={}\n{line}",
@@ -766,13 +812,14 @@ fn build_invite_key_line(
         .as_ref()
         .map(|p| p.as_str().to_string());
 
-    let invite = InviteKey::new(
+    let invite = InviteKey::new_v2(
         resolved.hub.to_string(),
         pin_kind,
         pin_hex,
         channel_id,
         channel_password,
         hub_pw,
+        *client.controller_public_key().as_bytes(),
     )
     .ok()?;
     let encoded = invite.encode().ok()?;

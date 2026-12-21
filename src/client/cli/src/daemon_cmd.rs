@@ -8,13 +8,15 @@ use orbinvexa_client_core::daemon::{
     send_boot_notification, send_ipc_request, send_ipc_request_with_timeout, start_daemon,
 };
 use orbinvexa_client_core::{
-    ClientError, HUB_VISIBLE_SECURITY_NOTICE, ResolvedClientSettings, TlsPinMode,
+    ClientError, HUB_VISIBLE_SECURITY_NOTICE, IDENTITY_KEY_ENV, ResolvedClientSettings, TlsPinMode,
+    load_or_create_identity_key, resolve_identity_key_path,
 };
 use proto::{NicknamePolicy, ShellType};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -50,8 +52,10 @@ pub fn build_daemon_start_config(
         .or_else(|| resolved.password.clone());
 
     let channel_mode = if create_channel {
+        // Zero-config strong channel password: auto-generate 128-bit password if user omitted one.
+        let strong_pw = effective_pw.unwrap_or_else(crypto::generate_strong_password);
         DaemonChannelMode::Create {
-            password: effective_pw,
+            password: Some(strong_pw),
             max_peers,
             chunk_size,
         }
@@ -68,8 +72,13 @@ pub fn build_daemon_start_config(
         }
     };
 
+    let identity_path = resolve_identity_key_path(resolved.identity_key_path.as_deref());
+    let controller_identity = Arc::new(load_or_create_identity_key(&identity_path)?);
+
     Ok(DaemonStartConfig {
-        endpoint: resolved.to_endpoint_config(),
+        endpoint: resolved
+            .to_endpoint_config()
+            .with_controller_identity(controller_identity),
         channel_mode,
         chunk_size: if chunk_size > 0 {
             (chunk_size as usize).max(1024)
@@ -305,6 +314,7 @@ fn spawn_detached_daemon_child(
         "ORBINVEXA_CHANNEL",
         "ORBINVEXA_CHANNEL_PASSWORD",
         "ORBINVEXA_STRICT_BLIND",
+        IDENTITY_KEY_ENV,
         DAEMON_STATE_ENV,
     ] {
         cmd.env_remove(var);
@@ -315,8 +325,11 @@ fn spawn_detached_daemon_child(
     }
     cmd.arg("--state-file").arg(state_path);
     cmd.arg("--server-name").arg(&resolved.server_name);
-    if resolved.strict_blind {
-        cmd.arg("--strict-blind");
+    if !resolved.strict_blind {
+        cmd.arg("--allow-hub-visible");
+    }
+    if let Some(ref id_path) = resolved.identity_key_path {
+        cmd.arg("--identity-key").arg(id_path);
     }
 
     cmd.env("ORBINVEXA_HUB", resolved.hub.to_string());
@@ -589,10 +602,18 @@ pub fn format_status_output(report: &DaemonStatusReport) -> String {
         report.nodes.len()
     );
     for n in &report.nodes {
-        match &n.nickname {
-            Some(name) => out.push_str(&format!("\n  - peer_id={} nickname={name}", n.peer_id)),
-            None => out.push_str(&format!("\n  - peer_id={} nickname=<none>", n.peer_id)),
-        }
+        let nick_part = match &n.nickname {
+            Some(name) => name.as_str(),
+            None => "<none>",
+        };
+        let sas_part = match &n.sas {
+            Some(sas) => sas.as_str(),
+            None => "<pending>",
+        };
+        out.push_str(&format!(
+            "\n  - peer_id={} nickname={nick_part} sas={sas_part}",
+            n.peer_id
+        ));
     }
     if let Some(ref key) = report.invite_key {
         out.push_str(&format!("\ninvite_key={key}"));

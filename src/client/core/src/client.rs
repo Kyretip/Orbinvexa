@@ -1,5 +1,6 @@
 //! High-level [`OrbinvexaClient`] facade for CLI, Web, and GUI frontends.
 
+use crypto::{IdentityKeyPair, IdentityPublicKey};
 use proto::{
     ControlMsg, E2eMsg, FsEntry, NicknamePolicy, PeerId, PeerRole, ShellType, StreamType,
 };
@@ -16,8 +17,9 @@ use crate::domain::{
     ServerCapabilitiesInfo, TransferReport,
 };
 use crate::error::ClientError;
+use crate::identity_store::resolve_hub_pin_bytes;
 use crate::ports::TransportPort;
-use crate::session::E2eStreamSession;
+use crate::session::{E2eStreamSession, HandshakeContext};
 use crate::transfer::{
     TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
 };
@@ -27,25 +29,38 @@ pub const HUB_VISIBLE_SECURITY_NOTICE: &str =
     "[SECURITY NOTICE] Connected Hub can observe node nicknames (policy=hub_visible)";
 
 /// Reusable ORBINVEXA Host/Node client orchestrating Hub capabilities negotiation,
-/// control-plane auth/channels, Double Ratchet command sessions, and isolated file transfers.
+/// control-plane auth/channels, mutually authenticated Ed25519 + Double Ratchet sessions,
+/// and isolated file transfers.
 pub struct OrbinvexaClient {
     transport: Arc<dyn TransportPort>,
     capabilities: Option<ServerCapabilitiesInfo>,
     local_nickname: Option<String>,
     channel: Option<ChannelHandle>,
     chunk_size: usize,
+    controller_identity: Arc<IdentityKeyPair>,
+    hub_pin_bytes: [u8; 32],
+    use_authenticated_handshake: bool,
+    pinned_node_keys: HashMap<PeerId, IdentityPublicKey>,
+    peer_sas: HashMap<PeerId, String>,
     command_sessions: HashMap<PeerId, E2eStreamSession>,
     next_req_id: AtomicU64,
 }
 
 impl OrbinvexaClient {
     /// Connects to an `orbinvexa-hub` over QUIC TLS 1.3, enforces mandatory `ServerCapabilities`
-    /// transparency + `--strict-blind` BEFORE transmitting any client data, and authenticates if
-    /// `auth_token` or `hub_password` is configured.
+    /// transparency + `strict_blind` (default `true`) BEFORE transmitting any client data,
+    /// and authenticates if `auth_token` or `hub_password` is configured.
     pub async fn connect_hub(config: HubEndpointConfig) -> Result<Self, ClientError> {
         let transport: Arc<dyn TransportPort> = HubRelayTransport::connect(&config).await?;
-        let mut client = Self::with_transport(transport);
+        let mut client = Self::with_transport(Arc::clone(&transport));
         client.local_nickname = config.nickname.clone();
+        client.hub_pin_bytes = resolve_hub_pin_bytes(
+            &config.tls_pin,
+            transport.peer_cert_sha256_hex().as_deref(),
+        );
+        if let Some(id) = config.controller_identity.clone() {
+            client.controller_identity = id;
+        }
 
         // Mandatory transparency & zero-trust policy check BEFORE auth/join.
         client.negotiate_capabilities(config.strict_blind).await?;
@@ -66,9 +81,40 @@ impl OrbinvexaClient {
             local_nickname: None,
             channel: None,
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            controller_identity: Arc::new(IdentityKeyPair::generate()),
+            hub_pin_bytes: [0u8; 32],
+            use_authenticated_handshake: true,
+            pinned_node_keys: HashMap::new(),
+            peer_sas: HashMap::new(),
             command_sessions: HashMap::new(),
             next_req_id: AtomicU64::new(1),
         }
+    }
+
+    /// Overrides the Controller Ed25519 identity keypair used for `HandshakeInitV2`.
+    pub fn set_controller_identity(&mut self, identity: Arc<IdentityKeyPair>) {
+        self.controller_identity = identity;
+    }
+
+    /// Returns this Controller's Ed25519 public key.
+    #[inline]
+    pub fn controller_public_key(&self) -> IdentityPublicKey {
+        self.controller_identity.public_key()
+    }
+
+    /// Sets the 32-byte Hub TLS pin bound into `HandshakeInitV2` / `HandshakeAckV2`.
+    pub fn set_hub_pin_bytes(&mut self, pin_bytes: [u8; 32]) {
+        self.hub_pin_bytes = pin_bytes;
+    }
+
+    /// Enables or disables legacy unsigned handshake fallback (`--allow-unpinned-controller`).
+    pub fn set_legacy_unpinned_handshake(&mut self, legacy: bool) {
+        self.use_authenticated_handshake = !legacy;
+    }
+
+    /// Returns the verified 48-bit Connection SAS (`XXXX-XXXX-XXXX`) for `peer_id`, if authenticated.
+    pub fn peer_sas(&self, peer_id: PeerId) -> Option<&str> {
+        self.peer_sas.get(&peer_id).map(String::as_str)
     }
 
     /// Sets the local peer nickname (`--name`). Under `NicknamePolicy::Blind`, this nickname is
@@ -111,7 +157,7 @@ impl OrbinvexaClient {
             if strict_blind {
                 self.transport.close();
                 return Err(ClientError::PolicyViolation(
-                    "connected Hub advertises nickname_policy=hub_visible, rejected by --strict-blind"
+                    "connected Hub advertises nickname_policy=hub_visible, rejected by default strict_blind policy (pass --allow-hub-visible or set strict_blind: false in orbin.yaml to opt in)"
                         .to_string(),
                 ));
             }
@@ -694,7 +740,7 @@ impl OrbinvexaClient {
     /// Downloads a remote file from `target` on an isolated QUIC `FileTransfer` stream
     /// with resume, automatic adaptive LZ4 compression, and `BLAKE3` verification.
     pub async fn pull(
-        &self,
+        &mut self,
         target: PeerId,
         remote_path: String,
         local_path: &Path,
@@ -713,18 +759,15 @@ impl OrbinvexaClient {
 
     /// Downloads a remote file with explicit [`TransferOptions`] (e.g. `--no-compress`).
     pub async fn pull_with_options(
-        &self,
+        &mut self,
         target: PeerId,
         remote_path: String,
         local_path: &Path,
         options: TransferOptions,
     ) -> Result<TransferReport, ClientError> {
-        let stream = self
-            .transport
-            .open_relay_stream(target, StreamType::FileTransfer)
+        let mut session = self
+            .open_stream_session(target, StreamType::FileTransfer)
             .await?;
-        let mut session =
-            E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
         let result =
             pull_file_over_session_with_options(&mut session, remote_path, local_path, options)
                 .await;
@@ -735,7 +778,7 @@ impl OrbinvexaClient {
     /// Uploads a local file to `target` on an isolated QUIC `FileTransfer` stream
     /// with resume, automatic adaptive LZ4 compression, and `BLAKE3` verification.
     pub async fn push(
-        &self,
+        &mut self,
         target: PeerId,
         local_path: &Path,
         remote_path: String,
@@ -754,18 +797,15 @@ impl OrbinvexaClient {
 
     /// Uploads a local file with explicit [`TransferOptions`] (e.g. `--no-compress`).
     pub async fn push_with_options(
-        &self,
+        &mut self,
         target: PeerId,
         local_path: &Path,
         remote_path: String,
         options: TransferOptions,
     ) -> Result<TransferReport, ClientError> {
-        let stream = self
-            .transport
-            .open_relay_stream(target, StreamType::FileTransfer)
+        let mut session = self
+            .open_stream_session(target, StreamType::FileTransfer)
             .await?;
-        let mut session =
-            E2eStreamSession::connect_initiator(target, StreamType::FileTransfer, stream).await?;
         let result =
             push_file_over_session_with_options(&mut session, local_path, remote_path, options)
                 .await;
@@ -778,17 +818,59 @@ impl OrbinvexaClient {
         self.transport.close();
     }
 
+    fn handshake_context(&self) -> HandshakeContext {
+        let channel_id = self
+            .channel
+            .as_ref()
+            .map(|c| c.channel_id.clone())
+            .unwrap_or_default();
+        HandshakeContext {
+            channel_id,
+            hub_pin_bytes: self.hub_pin_bytes,
+        }
+    }
+
+    async fn open_stream_session(
+        &mut self,
+        target: PeerId,
+        stream_type: StreamType,
+    ) -> Result<E2eStreamSession, ClientError> {
+        let stream = self
+            .transport
+            .open_relay_stream(target, stream_type)
+            .await?;
+        if self.use_authenticated_handshake {
+            let ctx = self.handshake_context();
+            let pinned = self.pinned_node_keys.get(&target).copied();
+            let session = E2eStreamSession::connect_initiator_authenticated(
+                target,
+                stream_type,
+                stream,
+                &ctx,
+                &self.controller_identity,
+                pinned,
+            )
+            .await?;
+            if let Some(node_pk) = session.remote_identity() {
+                self.pinned_node_keys.entry(target).or_insert(node_pk);
+            }
+            if let Some(sas) = session.connection_sas() {
+                self.peer_sas.insert(target, sas.to_string());
+            }
+            Ok(session)
+        } else {
+            E2eStreamSession::connect_initiator(target, stream_type, stream).await
+        }
+    }
+
     async fn ensure_command_session(
         &mut self,
         target: PeerId,
     ) -> Result<&mut E2eStreamSession, ClientError> {
         if !self.command_sessions.contains_key(&target) {
-            let stream = self
-                .transport
-                .open_relay_stream(target, StreamType::Command)
+            let session = self
+                .open_stream_session(target, StreamType::Command)
                 .await?;
-            let session =
-                E2eStreamSession::connect_initiator(target, StreamType::Command, stream).await?;
             self.command_sessions.insert(target, session);
         }
         self.command_sessions

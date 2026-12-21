@@ -16,6 +16,7 @@ pub mod config;
 pub mod daemon;
 pub mod domain;
 pub mod error;
+pub mod identity_store;
 pub mod ports;
 pub mod session;
 pub mod transfer;
@@ -31,8 +32,12 @@ pub use domain::{
     ServerCapabilitiesInfo, TlsPinMode, TransferReport,
 };
 pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
+pub use identity_store::{
+    IDENTITY_KEY_ENV, load_or_create_identity_key, resolve_hub_pin_bytes,
+    resolve_identity_key_path,
+};
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
-pub use session::E2eStreamSession;
+pub use session::{E2eStreamSession, HandshakeContext};
 pub use transfer::{
     COMPRESSION_MIN_FILE_BYTES, MAX_TRANSFER_CHUNK_BYTES, TransferOptions,
     handle_incoming_transfer, hash_local_file, pull_file_over_session_with_options,

@@ -1,4 +1,4 @@
-//! `orbinvexa-node` binary entrypoint — target PC execution agent.
+//! `orbinvexa-node` binary entrypoint — Zero-Trust E2E encrypted target execution agent.
 
 use clap::Parser;
 use orbinvexa_client_core::{
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroize;
 
 #[derive(Debug, Parser)]
 #[command(name = "orbinvexa-node", about = "ORBINVEXA E2E encrypted target execution agent")]
@@ -18,7 +19,7 @@ struct CliArgs {
     #[arg(short = 'c', long, env = "ORBINVEXA_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Single-line invite key (`orbx_...`) encoding hub address, TLS pin, channel, and passwords.
+    /// Single-line invite key (`orbx_...`) encoding hub address, TLS pin, channel, passwords, and Controller Ed25519 pubkey (v2).
     #[arg(long, env = "ORBINVEXA_KEY")]
     key: Option<String>,
 
@@ -59,24 +60,52 @@ struct CliArgs {
     #[arg(long, env = "ORBINVEXA_NODE_NAME")]
     name: Option<String>,
 
-    /// Reject connecting to any Hub that advertises `nickname_policy=hub_visible`.
+    /// Enforce strict zero-trust blind mode (now enabled by default; retained for compatibility).
     #[arg(long, default_value_t = false, env = "ORBINVEXA_STRICT_BLIND")]
     strict_blind: bool,
+
+    /// Explicitly opt out of default `strict_blind` and allow connecting to `hub_visible` Hubs.
+    #[arg(long, default_value_t = false)]
+    allow_hub_visible: bool,
+
+    /// Expected Controller Ed25519 public key (64 hex chars; automatically loaded from v2 `orbx_` key).
+    #[arg(long, env = "ORBINVEXA_CONTROLLER_PUBKEY")]
+    controller_pubkey: Option<String>,
+
+    /// Explicit opt-in escape hatch allowing operation without a pinned Controller Ed25519 key (legacy/unpinned mode).
+    #[arg(long, default_value_t = false)]
+    allow_unpinned_controller: bool,
 
     /// Chunk size in bytes for E2E file transfers (default: 262144 = 256 KiB).
     #[arg(long)]
     chunk_size: Option<usize>,
 }
 
+impl Drop for CliArgs {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.key {
+            k.zeroize();
+        }
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+        if let Some(ref mut p) = self.hub_password {
+            p.zeroize();
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    crypto::harden_process_memory();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = CliArgs::parse();
+    let mut args = CliArgs::parse();
 
     let file_cfg = match &args.config {
         Some(path) => Some(ClientFileConfig::load_from_path(
@@ -96,18 +125,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_cfg,
         ClientCliOverrides {
             hub: args.hub,
-            server_name: args.server_name,
-            pin_sha256: args.pin_sha256,
-            pin_blake3: args.pin_blake3,
+            server_name: args.server_name.take(),
+            pin_sha256: args.pin_sha256.take(),
+            pin_blake3: args.pin_blake3.take(),
             insecure: args.insecure,
             token: None,
-            hub_password: args.hub_password,
-            channel: args.channel,
-            password: args.password,
-            key: args.key,
-            name: args.name,
+            hub_password: args.hub_password.take(),
+            channel: args.channel.take(),
+            password: args.password.take(),
+            key: args.key.take(),
+            name: args.name.take(),
             node: None,
             strict_blind: args.strict_blind,
+            allow_hub_visible: args.allow_hub_visible,
+            controller_pubkey: args.controller_pubkey.take(),
+            identity_key_path: None,
+            allow_unpinned_controller: args.allow_unpinned_controller,
             chunk_size: args.chunk_size,
             wait_secs: None,
         },
@@ -117,12 +150,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "channel ID required: provide --channel <ID>, --key <orbx_...>, or set `channel:` in orbin.yaml",
     )?;
 
+    if resolved.controller_public_key.is_none() && !resolved.allow_unpinned_controller {
+        return Err(
+            "Zero-Trust policy: no Controller Ed25519 public key pinned (use a v2 `orbx_` key from `orbinvexa up`/`create-channel`, pass --controller-pubkey <HEX>, or explicitly opt in with --allow-unpinned-controller)"
+                .into(),
+        );
+    }
+
     let node_cfg = NodeConfig {
         endpoint: resolved.to_endpoint_config(),
         channel_id,
         channel_password: resolved.password,
         chunk_size: resolved.chunk_size,
         node_name: resolved.name,
+        expected_controller_key: resolved.controller_public_key,
+        node_identity: None,
+        allow_unpinned_controller: resolved.allow_unpinned_controller,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

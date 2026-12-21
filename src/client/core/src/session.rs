@@ -1,8 +1,14 @@
-//! Double Ratchet E2E encrypted stream session over a [`RelayStream`].
+//! Double Ratchet E2E encrypted stream session over a [`RelayStream`] with
+//! Phase 11 mutual Ed25519 authentication and BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`).
 
-use crypto::{DhKeyPair, PublicKeyBytes, RatchetSession};
-use proto::{BincodeCodec, E2eMsg, MessageCodec, PeerId, StreamType};
+use crypto::{
+    CryptoError, DhKeyPair, HANDSHAKE_ACK_V2_DOMAIN, HANDSHAKE_INIT_V2_DOMAIN, IdentityKeyPair,
+    IdentityPublicKey, PublicKeyBytes, RatchetSession, build_handshake_ack_v2_transcript,
+    build_handshake_init_v2_transcript, derive_connection_sas,
+};
+use proto::{BincodeCodec, E2eMsg, ErrorCode, MessageCodec, PeerId, StreamType};
 use tokio::io::AsyncWriteExt;
+use zeroize::Zeroizing;
 
 use crate::adapters::framing::{
     MAX_E2E_FRAME_BYTES, read_encrypted_frame, read_handshake_frame, write_encrypted_frame,
@@ -10,6 +16,13 @@ use crate::adapters::framing::{
 };
 use crate::error::ClientError;
 use crate::ports::RelayStream;
+
+/// Channel and Hub TLS pin context cryptographically bound into Phase 11 Ed25519 handshakes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeContext {
+    pub channel_id: String,
+    pub hub_pin_bytes: [u8; 32],
+}
 
 /// End-to-end encrypted bidirectional stream powered by Signal-like [`RatchetSession`].
 ///
@@ -22,11 +35,240 @@ pub struct E2eStreamSession {
     stream: RelayStream,
     ratchet: RatchetSession,
     codec: BincodeCodec,
+    remote_identity: Option<IdentityPublicKey>,
+    connection_sas: Option<String>,
 }
 
 impl E2eStreamSession {
-    /// Initiator side (Host): performs 1-RTT X25519 handshake (`HandshakeInit` -> `HandshakeAck`)
-    /// and initializes the Double Ratchet session.
+    /// Zero-Trust **Initiator (Controller)** handshake (`HandshakeInitV2` -> `HandshakeAckV2`):
+    /// - Signs the channel + Hub TLS pin + ephemeral X25519 pubkey with `controller_identity`.
+    /// - Strictly verifies the Node's Ed25519 `HandshakeAckV2` signature.
+    /// - Enforces first-seen Node identity pinning (`pinned_node_key`) to catch active Hub MITM.
+    /// - Derives the 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`).
+    pub async fn connect_initiator_authenticated(
+        peer_id: PeerId,
+        stream_type: StreamType,
+        mut stream: RelayStream,
+        ctx: &HandshakeContext,
+        controller_identity: &IdentityKeyPair,
+        pinned_node_key: Option<IdentityPublicKey>,
+    ) -> Result<Self, ClientError> {
+        let ephemeral = DhKeyPair::generate();
+        let init_eph_bytes = *ephemeral.public_key().as_bytes();
+        let ctrl_pk_bytes = *controller_identity.public_key().as_bytes();
+
+        let init_transcript =
+            build_handshake_init_v2_transcript(&ctx.channel_id, &ctx.hub_pin_bytes, &init_eph_bytes);
+        let init_sig = controller_identity.sign(HANDSHAKE_INIT_V2_DOMAIN, &init_transcript);
+
+        write_handshake_frame(
+            &mut stream.send,
+            &E2eMsg::HandshakeInitV2 {
+                ephemeral_public_key: init_eph_bytes,
+                controller_public_key: ctrl_pk_bytes,
+                signature: init_sig,
+            },
+        )
+        .await?;
+
+        let ack = read_handshake_frame(&mut stream.recv)
+            .await?
+            .ok_or_else(|| {
+                ClientError::PeerDisconnected(
+                    "peer closed stream during authenticated E2E handshake".to_string(),
+                )
+            })?;
+
+        let (remote_eph_bytes, node_pk_bytes, node_sig) = match ack {
+            E2eMsg::HandshakeAckV2 {
+                ephemeral_public_key,
+                node_public_key,
+                signature,
+            } => (ephemeral_public_key, node_public_key, signature),
+            E2eMsg::Error { code, msg, .. } => return Err(ClientError::Remote { code, msg }),
+            E2eMsg::HandshakeAck { .. } => {
+                return Err(ClientError::PolicyViolation(
+                    "remote peer replied with unauthenticated legacy HandshakeAck; Ed25519 HandshakeAckV2 required"
+                        .to_string(),
+                ));
+            }
+            _ => {
+                return Err(ClientError::InvalidArgument(
+                    "expected HandshakeAckV2 from remote peer".to_string(),
+                ));
+            }
+        };
+
+        let node_pk = IdentityPublicKey::new(node_pk_bytes);
+        if let Some(expected_node_pk) = pinned_node_key
+            && !expected_node_pk.ct_eq(&node_pk)
+        {
+            return Err(ClientError::PolicyViolation(format!(
+                "possible Hub MITM detected: peer {peer_id} presented a different Node Ed25519 identity key"
+            )));
+        }
+
+        let ack_transcript = build_handshake_ack_v2_transcript(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            &init_eph_bytes,
+            &remote_eph_bytes,
+            &ctrl_pk_bytes,
+        );
+        node_pk.verify(HANDSHAKE_ACK_V2_DOMAIN, &ack_transcript, &node_sig)?;
+
+        let remote_pub = PublicKeyBytes::new(remote_eph_bytes);
+        let shared_secret = ephemeral.diffie_hellman(&remote_pub)?;
+        let ratchet = RatchetSession::init_initiator(shared_secret, remote_pub)?;
+        let sas = derive_connection_sas(&ctx.channel_id, &ctrl_pk_bytes, &node_pk_bytes);
+
+        Ok(Self {
+            peer_id,
+            stream_type,
+            stream,
+            ratchet,
+            codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
+            remote_identity: Some(node_pk),
+            connection_sas: Some(sas),
+        })
+    }
+
+    /// Zero-Trust **Responder (Node)** handshake (`HandshakeInitV2` -> `HandshakeAckV2`):
+    /// - Strictly rejects unsigned legacy `HandshakeInit` frames before Ratchet setup.
+    /// - Verifies `controller_public_key == expected_controller_key` in constant time.
+    /// - Verifies Controller's Ed25519 signature over `(channel_id, hub_pin_bytes, ephemeral_pk)`.
+    /// - Signs `HandshakeAckV2` with `node_identity` and derives the 48-bit Connection SAS.
+    pub async fn accept_responder_authenticated(
+        peer_id: PeerId,
+        stream_type: StreamType,
+        mut stream: RelayStream,
+        ctx: &HandshakeContext,
+        node_identity: &IdentityKeyPair,
+        expected_controller_key: IdentityPublicKey,
+    ) -> Result<Self, ClientError> {
+        let init = read_handshake_frame(&mut stream.recv)
+            .await?
+            .ok_or_else(|| {
+                ClientError::Transport(
+                    "peer closed stream before authenticated HandshakeInitV2".to_string(),
+                )
+            })?;
+
+        let (remote_eph_bytes, ctrl_pk_bytes, ctrl_sig) = match init {
+            E2eMsg::HandshakeInitV2 {
+                ephemeral_public_key,
+                controller_public_key,
+                signature,
+            } => (ephemeral_public_key, controller_public_key, signature),
+            E2eMsg::HandshakeInit { .. } => {
+                let _ = write_handshake_frame(
+                    &mut stream.send,
+                    &E2eMsg::Error {
+                        id: None,
+                        code: ErrorCode::AuthFailed,
+                        msg: "unauthenticated legacy HandshakeInit rejected; Ed25519 HandshakeInitV2 required"
+                            .to_string(),
+                    },
+                )
+                .await;
+                return Err(ClientError::PolicyViolation(
+                    "rejected unauthenticated legacy HandshakeInit on pinned Node".to_string(),
+                ));
+            }
+            _ => {
+                let _ = write_handshake_frame(
+                    &mut stream.send,
+                    &E2eMsg::Error {
+                        id: None,
+                        code: ErrorCode::InvalidMessage,
+                        msg: "expected HandshakeInitV2 on incoming E2E stream".to_string(),
+                    },
+                )
+                .await;
+                return Err(ClientError::InvalidArgument(
+                    "expected HandshakeInitV2 on incoming E2E stream".to_string(),
+                ));
+            }
+        };
+
+        let presented_ctrl_pk = IdentityPublicKey::new(ctrl_pk_bytes);
+        if !expected_controller_key.ct_eq(&presented_ctrl_pk) {
+            let _ = write_handshake_frame(
+                &mut stream.send,
+                &E2eMsg::Error {
+                    id: None,
+                    code: ErrorCode::AuthFailed,
+                    msg: "unauthorized controller Ed25519 identity key".to_string(),
+                },
+            )
+            .await;
+            return Err(ClientError::PolicyViolation(
+                "rejected unauthorized controller Ed25519 public key".to_string(),
+            ));
+        }
+
+        let init_transcript = build_handshake_init_v2_transcript(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            &remote_eph_bytes,
+        );
+        if expected_controller_key
+            .verify(HANDSHAKE_INIT_V2_DOMAIN, &init_transcript, &ctrl_sig)
+            .is_err()
+        {
+            let _ = write_handshake_frame(
+                &mut stream.send,
+                &E2eMsg::Error {
+                    id: None,
+                    code: ErrorCode::AuthFailed,
+                    msg: "invalid controller Ed25519 handshake signature".to_string(),
+                },
+            )
+            .await;
+            return Err(ClientError::Crypto(CryptoError::SignatureVerificationFailed));
+        }
+
+        let remote_pub = PublicKeyBytes::new(remote_eph_bytes);
+        let responder_kp = DhKeyPair::generate();
+        let responder_eph_bytes = *responder_kp.public_key().as_bytes();
+        let shared_secret = responder_kp.diffie_hellman(&remote_pub)?;
+        let ratchet = RatchetSession::init_responder(shared_secret, responder_kp)?;
+
+        let node_pk_bytes = *node_identity.public_key().as_bytes();
+        let ack_transcript = build_handshake_ack_v2_transcript(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            &remote_eph_bytes,
+            &responder_eph_bytes,
+            &ctrl_pk_bytes,
+        );
+        let node_sig = node_identity.sign(HANDSHAKE_ACK_V2_DOMAIN, &ack_transcript);
+
+        write_handshake_frame(
+            &mut stream.send,
+            &E2eMsg::HandshakeAckV2 {
+                ephemeral_public_key: responder_eph_bytes,
+                node_public_key: node_pk_bytes,
+                signature: node_sig,
+            },
+        )
+        .await?;
+
+        let sas = derive_connection_sas(&ctx.channel_id, &ctrl_pk_bytes, &node_pk_bytes);
+
+        Ok(Self {
+            peer_id,
+            stream_type,
+            stream,
+            ratchet,
+            codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
+            remote_identity: Some(presented_ctrl_pk),
+            connection_sas: Some(sas),
+        })
+    }
+
+    /// Legacy/unpinned initiator handshake (`HandshakeInit` -> `HandshakeAck`) retained solely for
+    /// explicit `--allow-unpinned-controller` opt-in and low-level ratchet unit tests.
     pub async fn connect_initiator(
         peer_id: PeerId,
         stream_type: StreamType,
@@ -68,11 +310,13 @@ impl E2eStreamSession {
             stream,
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
+            remote_identity: None,
+            connection_sas: None,
         })
     }
 
-    /// Responder side (Node): receives `HandshakeInit`, sends `HandshakeAck`,
-    /// and initializes the Double Ratchet responder session.
+    /// Legacy/unpinned responder handshake (`HandshakeInit` -> `HandshakeAck`) retained solely for
+    /// explicit `--allow-unpinned-controller` opt-in and low-level ratchet unit tests.
     pub async fn accept_responder(
         peer_id: PeerId,
         stream_type: StreamType,
@@ -80,10 +324,16 @@ impl E2eStreamSession {
     ) -> Result<Self, ClientError> {
         let init = read_handshake_frame(&mut stream.recv)
             .await?
-            .ok_or_else(|| ClientError::Transport("peer closed stream before HandshakeInit".to_string()))?;
+            .ok_or_else(|| {
+                ClientError::Transport("peer closed stream before HandshakeInit".to_string())
+            })?;
 
         let remote_pub = match init {
             E2eMsg::HandshakeInit { public_key } => PublicKeyBytes::new(public_key),
+            E2eMsg::HandshakeInitV2 {
+                ephemeral_public_key,
+                ..
+            } => PublicKeyBytes::new(ephemeral_public_key),
             _ => {
                 return Err(ClientError::InvalidArgument(
                     "expected HandshakeInit on incoming E2E stream".to_string(),
@@ -110,6 +360,8 @@ impl E2eStreamSession {
             stream,
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
+            remote_identity: None,
+            connection_sas: None,
         })
     }
 
@@ -125,12 +377,24 @@ impl E2eStreamSession {
         self.stream_type
     }
 
+    /// Returns the verified remote Ed25519 identity key (populated for `Handshake*V2` sessions).
+    #[inline]
+    pub const fn remote_identity(&self) -> Option<IdentityPublicKey> {
+        self.remote_identity
+    }
+
+    /// Returns the derived 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`), if authenticated.
+    #[inline]
+    pub fn connection_sas(&self) -> Option<&str> {
+        self.connection_sas.as_deref()
+    }
+
     /// Encrypts and transmits an [`E2eMsg`] through the Double Ratchet.
     pub async fn send_msg(&mut self, msg: &E2eMsg) -> Result<(), ClientError> {
-        let mut plaintext = self.codec.encode(msg)?;
+        let plaintext = Zeroizing::new(self.codec.encode(msg)?);
         let ad = [self.stream_type.as_u8()];
         let encrypted = self.ratchet.encrypt(&plaintext, &ad)?;
-        zeroize::Zeroize::zeroize(&mut plaintext);
+        drop(plaintext);
         write_encrypted_frame(&mut self.stream.send, &encrypted).await
     }
 
