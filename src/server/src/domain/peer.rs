@@ -14,6 +14,9 @@ pub struct Peer {
     pub host_authenticated: bool,
     pub channel_id: Option<ChannelId>,
     pub role: Option<PeerRole>,
+    /// Optional peer nickname stored ONLY when Hub runs under `NicknamePolicy::HubVisible`.
+    /// Under the default `NicknamePolicy::Blind`, this field is strictly `None`.
+    pub nickname: Option<String>,
 }
 
 impl Peer {
@@ -31,6 +34,7 @@ impl Peer {
             host_authenticated,
             channel_id: None,
             role: None,
+            nickname: None,
         }
     }
 }

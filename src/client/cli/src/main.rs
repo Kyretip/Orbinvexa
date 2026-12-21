@@ -3,15 +3,17 @@
 mod output;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use proto::{ErrorCode, PeerId, PeerRole, ShellType};
+use orbinvexa_client_core::{
+    ClientCliOverrides, ClientConfigSection, ClientError, ClientFileConfig,
+    DEFAULT_TRANSFER_CHUNK_SIZE, OrbinvexaClient, ResolvedClientSettings, TlsPinMode,
+    resolve_client_settings,
+};
+use proto::{InviteKey, PeerId, PeerRole, PinKind, ShellType};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use orbinvexa_client_core::{
-    ClientError, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, OrbinvexaClient, TlsPinMode,
-};
 
 use crate::output::AgentJsonOutput;
 
@@ -40,13 +42,21 @@ impl From<CliShell> for ShellType {
     about = "ORBINVEXA E2E encrypted remote command and file execution CLI"
 )]
 struct Cli {
-    /// Hub QUIC address (e.g. 127.0.0.1:4433).
-    #[arg(long, global = true, default_value = "127.0.0.1:4433", env = "ORBINVEXA_HUB")]
-    hub: SocketAddr,
+    /// Path to `orbin.yaml` or `.orbin` profile configuration file.
+    #[arg(short = 'c', long, global = true, env = "ORBINVEXA_CONFIG")]
+    config: Option<PathBuf>,
 
-    /// TLS SNI server name.
-    #[arg(long, global = true, default_value = "localhost")]
-    server_name: String,
+    /// Single-line invite key (`orbx_...`) populating hub, TLS pin, channel, and passwords.
+    #[arg(long, global = true, env = "ORBINVEXA_KEY")]
+    key: Option<String>,
+
+    /// Hub QUIC address (overrides --key and orbin.yaml; default: 127.0.0.1:4433).
+    #[arg(long, global = true, env = "ORBINVEXA_HUB")]
+    hub: Option<SocketAddr>,
+
+    /// TLS SNI server name (default: localhost).
+    #[arg(long, global = true)]
+    server_name: Option<String>,
 
     /// Pin Hub self-signed TLS certificate by SHA-256 fingerprint.
     #[arg(long, global = true, env = "ORBINVEXA_PIN_SHA256")]
@@ -69,20 +79,28 @@ struct Cli {
     hub_password: Option<String>,
 
     /// Target Hub channel ID (for exec/ls/read/write/pull/push).
-    #[arg(short, long, global = true, env = "ORBINVEXA_CHANNEL")]
+    #[arg(long, global = true, env = "ORBINVEXA_CHANNEL")]
     channel: Option<String>,
 
     /// Optional channel password (verified on Hub via Argon2id).
-    #[arg(short, long, global = true, env = "ORBINVEXA_CHANNEL_PASSWORD")]
+    #[arg(short = 'p', long, global = true, env = "ORBINVEXA_CHANNEL_PASSWORD")]
     password: Option<String>,
 
-    /// Target Node peer ID (auto-discovers first Node in channel when omitted).
+    /// Target Node peer ID (auto-discovers newest active Node when omitted).
     #[arg(long, global = true)]
     peer: Option<u32>,
 
-    /// Wait timeout in seconds when discovering a Node peer in the channel.
-    #[arg(long, global = true, default_value_t = 10)]
-    wait_secs: u64,
+    /// Target Node nickname (matches `--name` via E2E Double Ratchet under `blind` policy).
+    #[arg(long, global = true)]
+    node: Option<String>,
+
+    /// Reject connecting to any Hub advertising `nickname_policy=hub_visible` (`PolicyViolation`).
+    #[arg(long, global = true, default_value_t = false, env = "ORBINVEXA_STRICT_BLIND")]
+    strict_blind: bool,
+
+    /// Wait timeout in seconds when discovering a Node peer in the channel (default: 10).
+    #[arg(long, global = true)]
+    wait_secs: Option<u64>,
 
     /// Emit fixed-schema single-line JSON output for agents and scripts.
     #[arg(long, global = true, default_value_t = false)]
@@ -94,7 +112,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Allocate a new blind-relay channel on `orbinvexa-hub`.
+    /// Allocate a new blind-relay channel on `orbinvexa-hub` and output a ready-to-use `invite_key=orbx_...`.
     CreateChannel {
         /// Optional password hashed via Argon2id on the Hub.
         #[arg(long)]
@@ -230,10 +248,43 @@ async fn main() -> ExitCode {
 
 async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     let started = Instant::now();
-    let tls_pin = resolve_tls_pin(&cli)?;
-    let endpoint_cfg = HubEndpointConfig::new(cli.hub, cli.server_name.clone(), tls_pin, cli.token)
-        .with_hub_password(cli.hub_password);
-    let mut client = OrbinvexaClient::connect_hub(endpoint_cfg).await?;
+
+    let file_cfg = match &cli.config {
+        Some(path) => Some(ClientFileConfig::load_from_path(
+            path,
+            ClientConfigSection::Host,
+        )?),
+        None => match ClientFileConfig::discover_default_path() {
+            Some(path) => Some(ClientFileConfig::load_from_path(
+                &path,
+                ClientConfigSection::Host,
+            )?),
+            None => None,
+        },
+    };
+
+    let resolved = resolve_client_settings(
+        file_cfg,
+        ClientCliOverrides {
+            hub: cli.hub,
+            server_name: cli.server_name,
+            pin_sha256: cli.pin_sha256,
+            pin_blake3: cli.pin_blake3,
+            insecure: cli.insecure,
+            token: cli.token,
+            hub_password: cli.hub_password,
+            channel: cli.channel,
+            password: cli.password,
+            key: cli.key,
+            name: None,
+            node: cli.node,
+            strict_blind: cli.strict_blind,
+            chunk_size: None,
+            wait_secs: cli.wait_secs,
+        },
+    )?;
+
+    let mut client = OrbinvexaClient::connect_hub(resolved.to_endpoint_config()).await?;
 
     let outcome = match cli.command {
         Commands::CreateChannel {
@@ -242,15 +293,29 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             chunk_size,
             hold,
         } => {
-            let pw = channel_password.or(cli.password);
-            let handle = client.create_channel(pw, max_peers, chunk_size).await?;
-            let summary = format!(
-                "channel_id={} peer_id={} max_peers={} chunk_size={}",
-                handle.channel_id,
-                handle.self_peer_id.as_u32(),
-                handle.max_peers,
-                handle.chunk_size
-            );
+            let pw = channel_password
+                .or_else(|| resolved.password.as_ref().map(|p| p.as_str().to_string()));
+            let handle = client
+                .create_channel(pw.clone(), max_peers, chunk_size)
+                .await?;
+
+            let invite_line = build_invite_key_line(&resolved, &client, &handle.channel_id, pw);
+            let summary = match invite_line {
+                Some(line) => format!(
+                    "channel_id={} peer_id={} max_peers={} chunk_size={}\n{line}",
+                    handle.channel_id,
+                    handle.self_peer_id.as_u32(),
+                    handle.max_peers,
+                    handle.chunk_size
+                ),
+                None => format!(
+                    "channel_id={} peer_id={} max_peers={} chunk_size={}",
+                    handle.channel_id,
+                    handle.self_peer_id.as_u32(),
+                    handle.max_peers,
+                    handle.chunk_size
+                ),
+            };
             let out = AgentJsonOutput::success(
                 summary,
                 String::new(),
@@ -276,14 +341,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             Ok(out)
         }
         Commands::Exec { shell, command } => {
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let res = client.exec(target, shell.into(), command).await?;
             Ok(AgentJsonOutput::success(
                 res.stdout,
@@ -293,14 +351,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             ))
         }
         Commands::Ls { path } => {
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let entries = client.fs_ls(target, path).await?;
             let mut lines = String::new();
             for e in entries {
@@ -319,14 +370,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             offset,
             max_bytes,
         } => {
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let (data, _eof) = client.fs_read(target, path, offset, max_bytes).await?;
             let text = String::from_utf8_lossy(&data).into_owned();
             Ok(AgentJsonOutput::success(
@@ -351,14 +395,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                     ));
                 }
             };
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let written = client.fs_write(target, path, data, append).await?;
             Ok(AgentJsonOutput::success(
                 format!("bytes_written={written}"),
@@ -371,14 +408,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             remote_path,
             local_path,
         } => {
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let report = client.pull(target, remote_path, &local_path).await?;
             Ok(AgentJsonOutput::success(
                 format!(
@@ -401,14 +431,7 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             chunk_size,
         } => {
             client.set_chunk_size(chunk_size);
-            let target = join_and_resolve_node(
-                &mut client,
-                cli.channel,
-                cli.password,
-                cli.peer,
-                cli.wait_secs,
-            )
-            .await?;
+            let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
             let report = client.push(target, &local_path, remote_path).await?;
             Ok(AgentJsonOutput::success(
                 format!(
@@ -431,32 +454,50 @@ async fn run_cli(cli: Cli) -> Result<AgentJsonOutput, ClientError> {
     outcome
 }
 
-fn resolve_tls_pin(cli: &Cli) -> Result<TlsPinMode, ClientError> {
-    if let Some(fp) = &cli.pin_sha256 {
-        Ok(TlsPinMode::Sha256Fingerprint(fp.clone()))
-    } else if let Some(fp) = &cli.pin_blake3 {
-        Ok(TlsPinMode::Blake3Fingerprint(fp.clone()))
-    } else if cli.insecure {
-        Ok(TlsPinMode::InsecureSkipVerify)
-    } else {
-        Err(ClientError::Remote {
-            code: ErrorCode::AuthFailed,
-            msg: "TLS verification required: pass --pin-sha256, --pin-blake3, or --insecure"
-                .to_string(),
-        })
-    }
+fn build_invite_key_line(
+    resolved: &ResolvedClientSettings,
+    client: &OrbinvexaClient,
+    channel_id: &str,
+    channel_password: Option<String>,
+) -> Option<String> {
+    let (pin_kind, pin_hex) = match &resolved.tls_pin {
+        TlsPinMode::Sha256Fingerprint(fp) => (PinKind::Sha256, fp.clone()),
+        TlsPinMode::Blake3Fingerprint(fp) => (PinKind::Blake3, fp.clone()),
+        TlsPinMode::InsecureSkipVerify => (
+            PinKind::Sha256,
+            client.transport().peer_cert_sha256_hex()?,
+        ),
+    };
+
+    let hub_pw = resolved
+        .hub_password
+        .as_ref()
+        .map(|p| p.as_str().to_string());
+
+    let invite = InviteKey::new(
+        resolved.hub.to_string(),
+        pin_kind,
+        pin_hex,
+        channel_id,
+        channel_password,
+        hub_pw,
+    )
+    .ok()?;
+    let encoded = invite.encode().ok()?;
+    Some(format!("invite_key={}", encoded.as_str()))
 }
 
 async fn join_and_resolve_node(
     client: &mut OrbinvexaClient,
-    channel: Option<String>,
-    password: Option<String>,
+    resolved: &ResolvedClientSettings,
     explicit_peer: Option<u32>,
-    wait_secs: u64,
 ) -> Result<PeerId, ClientError> {
-    let channel_id = channel.ok_or_else(|| {
-        ClientError::InvalidArgument("--channel <CHANNEL_ID> is required".to_string())
+    let channel_id = resolved.channel.clone().ok_or_else(|| {
+        ClientError::InvalidArgument(
+            "--channel <CHANNEL_ID> (or --key <orbx_...>) is required".to_string(),
+        )
     })?;
+    let password = resolved.password.as_ref().map(|p| p.as_str().to_string());
     client
         .join_channel(channel_id, password, PeerRole::Host)
         .await?;
@@ -465,45 +506,62 @@ async fn join_and_resolve_node(
         return Ok(PeerId::new(raw_id));
     }
 
+    if let Some(node_name) = &resolved.target_node {
+        return client
+            .resolve_node_by_name(node_name, Duration::from_secs(resolved.wait_secs))
+            .await;
+    }
+
     client
-        .resolve_or_wait_peer(PeerRole::Node, Duration::from_secs(wait_secs))
+        .resolve_or_wait_peer(PeerRole::Node, Duration::from_secs(resolved.wait_secs))
         .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::ErrorCode;
 
     #[test]
     fn json_output_schema_is_single_line_and_fixed() {
-        let ok = AgentJsonOutput::success("hello\nworld".to_string(), String::new(), 0, 15);
+        let ok = AgentJsonOutput::success(
+            "channel_id=ch_01 peer_id=1 max_peers=2 chunk_size=262144\ninvite_key=orbx_abc"
+                .to_string(),
+            String::new(),
+            0,
+            15,
+        );
         let line = ok.to_json_line();
         assert!(!line.contains('\n'));
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid json");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["exit_code"], 0);
-        assert_eq!(parsed["stdout"], "hello\nworld");
+        assert!(parsed["stdout"].as_str().unwrap().contains("invite_key=orbx_abc"));
         assert_eq!(parsed["stderr"], "");
         assert!(parsed["error_code"].is_null());
         assert_eq!(parsed["duration_ms"], 15);
 
-        let err = AgentJsonOutput::failure(ErrorCode::FileLocked, "busy".to_string(), 7);
+        let err = AgentJsonOutput::failure(ErrorCode::PolicyViolation, "strict-blind".to_string(), 7);
         let err_line = err.to_json_line();
         assert!(!err_line.contains('\n'));
         let parsed_err: serde_json::Value = serde_json::from_str(&err_line).expect("valid json");
         assert_eq!(parsed_err["ok"], false);
         assert_eq!(parsed_err["exit_code"], 1);
-        assert_eq!(parsed_err["error_code"], "FileLocked");
+        assert_eq!(parsed_err["error_code"], "PolicyViolation");
         assert_eq!(parsed_err["duration_ms"], 7);
     }
 
     #[test]
-    fn cli_parses_all_subcommands_with_global_json_flag() {
+    fn cli_parses_config_key_node_strict_blind_and_json() {
         let parsed = Cli::try_parse_from([
             "orbinvexa",
-            "--insecure",
-            "--channel",
-            "ch_01",
+            "-c",
+            "orbin.yaml",
+            "--key",
+            "orbx_test",
+            "--node",
+            "gpu-worker-01",
+            "--strict-blind",
             "exec",
             "--shell",
             "powershell",
@@ -512,7 +570,9 @@ mod tests {
         ])
         .expect("parse exec");
         assert!(parsed.json);
-        assert!(parsed.insecure);
-        assert_eq!(parsed.channel.as_deref(), Some("ch_01"));
+        assert!(parsed.strict_blind);
+        assert_eq!(parsed.config, Some(PathBuf::from("orbin.yaml")));
+        assert_eq!(parsed.key.as_deref(), Some("orbx_test"));
+        assert_eq!(parsed.node.as_deref(), Some("gpu-worker-01"));
     }
 }

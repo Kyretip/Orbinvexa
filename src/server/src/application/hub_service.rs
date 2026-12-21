@@ -1,11 +1,12 @@
 //! Core Hub application service (`HubService`).
 //!
-//! Coordinates peer registration, Host authentication, channel lifecycle,
-//! Argon2id password verification, blind-routing authorization, and disconnect broadcasts.
+//! Coordinates peer registration, dual-layer authentication, channel lifecycle,
+//! Argon2id password verification, zero-trust nickname policy enforcement,
+//! blind-routing authorization, disconnect broadcasts, and live admin controls.
 
 use crypto::PasswordHasherPort;
 use dashmap::DashMap;
-use proto::{ChannelId, ControlMsg, ErrorCode, PeerId, PeerRole};
+use proto::{ChannelId, ControlMsg, ErrorCode, NicknamePolicy, PeerId, PeerRole};
 use rand_core::{OsRng, RngCore};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -13,11 +14,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroize;
 
 use crate::domain::{
-    Channel, ChannelPasswordHash, ChannelRules, ChannelStatusSummary, HubStatusSnapshot, Peer,
-    SharedHubConfig,
+    Channel, ChannelPasswordHash, ChannelRules, ChannelStatusSummary, HubCliOverrides, HubConfig,
+    HubFileConfig, HubStatusSnapshot, Peer, PeerStatusSummary, SharedHubConfig,
 };
 use crate::error::HubError;
-use crate::ports::{PeerControlSink, RateLimitDecision, RateLimiterPort};
+use crate::ports::{PeerControlSink, RateLimitDecision, RateLimiterPort, RelayEndpointPort};
 
 /// Entry binding a domain [`Peer`] to its control notification sink.
 struct PeerEntry {
@@ -150,12 +151,23 @@ impl HubService {
                 channel_id,
                 mut password,
                 role,
+                mut nickname,
             } => {
                 let res = self
-                    .handle_join_channel(peer_id, remote_ip, &channel_id, password.as_deref(), role)
+                    .handle_join_channel(
+                        peer_id,
+                        remote_ip,
+                        &channel_id,
+                        password.as_deref(),
+                        role,
+                        nickname.as_deref(),
+                    )
                     .await;
                 if let Some(ref mut p) = password {
                     p.zeroize();
+                }
+                if let Some(ref mut n) = nickname {
+                    n.zeroize();
                 }
                 res
             }
@@ -247,6 +259,64 @@ impl HubService {
         }
     }
 
+    /// Immediately disconnects a target peer and removes it from its channel without affecting other peers.
+    pub fn kick_peer(
+        &self,
+        peer_id: PeerId,
+        endpoint: &dyn RelayEndpointPort,
+    ) -> Result<(), HubError> {
+        if !self.peers.contains_key(&peer_id) {
+            return Err(HubError::domain(
+                ErrorCode::PeerNotFound,
+                format!("peer {peer_id} is not connected"),
+            ));
+        }
+
+        let _ = endpoint.disconnect_peer(peer_id, "kicked by hub administrator");
+        self.on_peer_disconnected(peer_id, "kicked by hub administrator");
+        Ok(())
+    }
+
+    /// Immediately disconnects every peer in `channel_id_raw` and removes the channel.
+    pub fn close_channel(
+        &self,
+        channel_id_raw: &str,
+        endpoint: &dyn RelayEndpointPort,
+    ) -> Result<usize, HubError> {
+        let channel_id = ChannelId::new(channel_id_raw)?;
+        let Some((_, channel)) = self.channels.remove(&channel_id) else {
+            return Err(HubError::domain(
+                ErrorCode::ChannelNotFound,
+                format!("channel '{channel_id}' not found"),
+            ));
+        };
+
+        let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
+        let count = peer_ids.len();
+
+        for peer_id in peer_ids {
+            self.peers.remove(&peer_id);
+            let _ = endpoint.disconnect_peer(peer_id, "channel closed by hub administrator");
+        }
+
+        Ok(count)
+    }
+
+    /// Adds `ip` to the live manual IP blocklist.
+    pub fn ban_ip(&self, ip: IpAddr) {
+        self.rate_limiter.ban_ip(ip);
+    }
+
+    /// Removes `ip` from the live manual IP blocklist.
+    pub fn unban_ip(&self, ip: IpAddr) -> bool {
+        self.rate_limiter.unban_ip(ip)
+    }
+
+    /// Updates the global `max_total_connections` runtime limit lock-free via `ArcSwap`.
+    pub fn set_max_total_connections(&self, max_connections: usize) -> Result<usize, HubError> {
+        self.config.set_max_total_connections(max_connections)
+    }
+
     /// Updates the global `max_peers_per_channel` runtime limit via `ArcSwap`.
     pub fn set_global_max_peers(&self, max_peers: u16) -> Result<u16, HubError> {
         self.config.set_max_peers_per_channel(max_peers)
@@ -262,20 +332,92 @@ impl HubService {
         self.config.set_rate_limit(capacity, refill_per_sec)
     }
 
-    /// Produces a snapshot of active connections and channels for the console `status` command.
+    /// Reloads `orbin.yaml` / `.orbin` / `hub.toml` live without dropping active QUIC connections.
+    ///
+    /// Applies updated connection limits, per-channel limits, rate-limit parameters,
+    /// authentication policies, and `nickname_policy` atomically.
+    pub fn reload_config(&self) -> Result<String, HubError> {
+        let current = self.config.snapshot();
+        let path = current
+            .config_path
+            .clone()
+            .or_else(HubFileConfig::discover_default_path)
+            .ok_or_else(|| {
+                HubError::Config(
+                    "no config file path configured or discovered (orbin.yaml / .orbin / hub.toml)"
+                        .to_string(),
+                )
+            })?;
+
+        let file_cfg = HubFileConfig::load_from_path(&path)?;
+        let reloaded = HubConfig::from_layers(
+            Some(file_cfg),
+            HubCliOverrides {
+                config_path: Some(path.clone()),
+                ..HubCliOverrides::default()
+            },
+            self.hasher.as_ref(),
+        )?;
+
+        self.rate_limiter.update_policy(
+            reloaded.rate_limit_capacity,
+            reloaded.rate_limit_refill_per_sec,
+            reloaded.rate_limit_max_auth_strikes,
+            reloaded.rate_limit_ban_secs,
+        )?;
+        self.config.apply_reloaded(reloaded);
+
+        let applied = self.config.snapshot();
+        Ok(format!(
+            "Reloaded {} (max_connections={}, max_peers={}, host_auth={}, hub_auth={}, nickname_policy={}, rate_limit={}/{}/s)",
+            path.display(),
+            applied.max_total_connections,
+            applied.max_peers_per_channel,
+            applied.require_host_auth,
+            applied.require_hub_auth,
+            applied.nickname_policy,
+            applied.rate_limit_capacity,
+            applied.rate_limit_refill_per_sec,
+        ))
+    }
+
+    /// Produces a snapshot of active connections, privacy policy, banned IPs, and channels.
     pub fn status_snapshot(&self, active_bind_addr: std::net::SocketAddr) -> HubStatusSnapshot {
         let cfg = self.config.snapshot();
         let (rate_limit_capacity, rate_limit_refill_per_sec) = self.rate_limiter.current_limits();
+        let show_nicknames = cfg.nickname_policy == NicknamePolicy::HubVisible;
+
         let mut channels: Vec<ChannelStatusSummary> = self
             .channels
             .iter()
             .map(|entry| {
                 let ch = entry.value();
+                let mut peers: Vec<PeerStatusSummary> = ch
+                    .peers
+                    .iter()
+                    .map(|(pid, role)| {
+                        let nickname = if show_nicknames {
+                            self.peers
+                                .get(pid)
+                                .and_then(|p| p.peer.nickname.clone())
+                        } else {
+                            None
+                        };
+                        PeerStatusSummary {
+                            peer_id: pid.as_u32(),
+                            role: Some(*role),
+                            nickname,
+                        }
+                    })
+                    .collect();
+                peers.sort_by_key(|p| p.peer_id);
+
                 ChannelStatusSummary {
                     channel_id: ch.id.as_str().to_string(),
                     peer_count: ch.peers.len(),
                     max_peers: ch.rules.max_peers.min(cfg.max_peers_per_channel),
                     password_protected: ch.is_password_protected(),
+                    peers,
                 }
             })
             .collect();
@@ -288,8 +430,10 @@ impl HubService {
             global_max_peers_per_channel: cfg.max_peers_per_channel,
             require_host_auth: cfg.require_host_auth,
             require_hub_auth: cfg.require_hub_auth,
+            nickname_policy: cfg.nickname_policy,
             rate_limit_capacity,
             rate_limit_refill_per_sec,
+            banned_ips: self.rate_limiter.banned_ips(),
             channels,
         }
     }
@@ -560,6 +704,7 @@ impl HubService {
         channel_id_raw: &str,
         password: Option<&str>,
         role: PeerRole,
+        raw_nickname: Option<&str>,
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let cfg = self.config.snapshot();
 
@@ -668,6 +813,17 @@ impl HubService {
             }
         }
 
+        // Zero-trust nickname policy enforcement:
+        // - Blind (default): discard any nickname completely; NEVER store, log, or echo it.
+        // - HubVisible: accept bounded sanitized nickname for admin console visibility.
+        let effective_nickname = match cfg.nickname_policy {
+            NicknamePolicy::Blind => None,
+            NicknamePolicy::HubVisible => raw_nickname
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect::<String>()),
+        };
+
         let existing_peers: Vec<(PeerId, PeerRole)> = {
             let Some(mut channel) = self.channels.get_mut(&channel_id) else {
                 return (
@@ -702,17 +858,26 @@ impl HubService {
         if let Some(mut entry) = self.peers.get_mut(&peer_id) {
             entry.peer.channel_id = Some(channel_id.clone());
             entry.peer.role = Some(role);
+            entry.peer.nickname = effective_nickname.clone();
         }
 
         let joined_msg = ControlMsg::PeerJoined {
             channel_id: channel_id.as_str().to_string(),
             peer_id: peer_id.as_u32(),
             role,
+            nickname: effective_nickname,
         };
 
         // Notify all existing peers in the channel about the newcomer,
         // and inform the newcomer about existing peers as well.
         for (other_id, other_role) in existing_peers {
+            let other_nickname = if cfg.nickname_policy == NicknamePolicy::HubVisible {
+                self.peers
+                    .get(&other_id)
+                    .and_then(|e| e.peer.nickname.clone())
+            } else {
+                None
+            };
             if let Some(other_entry) = self.peers.get(&other_id) {
                 other_entry.sink.send_control(joined_msg.clone());
             }
@@ -721,6 +886,7 @@ impl HubService {
                     channel_id: channel_id.as_str().to_string(),
                     peer_id: other_id.as_u32(),
                     role: other_role,
+                    nickname: other_nickname,
                 });
             }
         }

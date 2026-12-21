@@ -1,4 +1,5 @@
-//! IP-based Token Bucket rate-limiter with graduated throttling, silent drop, and hot-reload.
+//! IP-based Token Bucket rate-limiter with graduated throttling, silent drop,
+//! live manual IP blocklist (`ban` / `unban`), and hot-reload.
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -94,12 +95,14 @@ impl IpBucket {
 /// Concurrent per-IP Token Bucket adapter implementing [`RateLimiterPort`].
 ///
 /// Escalation behavior:
-/// 1. Normal traffic consumes tokens and returns `Allow`.
-/// 2. Exhausted tokens or initial auth failures return `Delay(backoff)` to tarpit abusers.
-/// 3. Continued spam or auth brute-force returns `Drop` for silent packet/connection drops.
+/// 1. Manually banned IPs (`ban <ip>`) are immediately returned as `Drop` (silent drop).
+/// 2. Normal traffic consumes tokens and returns `Allow`.
+/// 3. Exhausted tokens or initial auth failures return `Delay(backoff)` to tarpit abusers.
+/// 4. Continued spam or auth brute-force returns `Drop` for silent packet/connection drops.
 pub struct TokenBucketRateLimiter {
     cfg: ArcSwap<RateLimiterConfig>,
     buckets: DashMap<IpAddr, IpBucket>,
+    manual_bans: DashMap<IpAddr, ()>,
 }
 
 impl TokenBucketRateLimiter {
@@ -108,6 +111,7 @@ impl TokenBucketRateLimiter {
         Self {
             cfg: ArcSwap::from_pointee(cfg),
             buckets: DashMap::new(),
+            manual_bans: DashMap::new(),
         }
     }
 
@@ -117,6 +121,10 @@ impl TokenBucketRateLimiter {
     }
 
     fn consume(&self, ip: IpAddr, cost: f64) -> RateLimitDecision {
+        if self.manual_bans.contains_key(&ip) {
+            return RateLimitDecision::Drop;
+        }
+
         let cfg = self.cfg.load();
         let now = Instant::now();
         self.prune_if_needed(&cfg, now);
@@ -172,6 +180,10 @@ impl RateLimiterPort for TokenBucketRateLimiter {
     }
 
     fn record_auth_failure(&self, ip: IpAddr) -> RateLimitDecision {
+        if self.manual_bans.contains_key(&ip) {
+            return RateLimitDecision::Drop;
+        }
+
         let cfg = self.cfg.load();
         let now = Instant::now();
         let mut bucket = self
@@ -213,8 +225,70 @@ impl RateLimiterPort for TokenBucketRateLimiter {
         Ok(())
     }
 
+    fn update_policy(
+        &self,
+        capacity: f64,
+        refill_per_sec: f64,
+        max_auth_strikes: u32,
+        ban_secs: u64,
+    ) -> Result<(), HubError> {
+        if !capacity.is_finite() || capacity <= 0.0 {
+            return Err(HubError::Config(
+                "rate_limit_capacity must be a positive finite number".to_string(),
+            ));
+        }
+        if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
+            return Err(HubError::Config(
+                "rate_limit_refill_per_sec must be a positive finite number".to_string(),
+            ));
+        }
+        if max_auth_strikes == 0 {
+            return Err(HubError::Config(
+                "rate_limit_max_auth_strikes must be at least 1".to_string(),
+            ));
+        }
+        if ban_secs == 0 {
+            return Err(HubError::Config(
+                "rate_limit_ban_secs must be at least 1".to_string(),
+            ));
+        }
+        self.cfg.rcu(|current| {
+            let mut next = **current;
+            next.capacity = capacity;
+            next.refill_per_sec = refill_per_sec;
+            next.max_auth_strikes = max_auth_strikes;
+            next.ban_duration = Duration::from_secs(ban_secs);
+            next
+        });
+        Ok(())
+    }
+
     fn current_limits(&self) -> (f64, f64) {
         let cfg = self.cfg.load();
         (cfg.capacity, cfg.refill_per_sec)
+    }
+
+    fn ban_ip(&self, ip: IpAddr) {
+        self.manual_bans.insert(ip, ());
+    }
+
+    fn unban_ip(&self, ip: IpAddr) -> bool {
+        let was_manual = self.manual_bans.remove(&ip).is_some();
+        let mut was_temp = false;
+        if let Some(mut bucket) = self.buckets.get_mut(&ip)
+            && bucket.banned_until.is_some()
+        {
+            bucket.banned_until = None;
+            bucket.auth_strikes = 0;
+            bucket.spam_strikes = 0;
+            was_temp = true;
+        }
+        was_manual || was_temp
+    }
+
+    fn banned_ips(&self) -> Vec<IpAddr> {
+        let mut list: Vec<IpAddr> = self.manual_bans.iter().map(|e| *e.key()).collect();
+        list.sort();
+        list
     }
 }

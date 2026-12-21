@@ -1,7 +1,8 @@
-//! `orbinvexa-hub` binary entrypoint — composition root wiring CLI, `hub.toml`, QUIC server, and console.
+//! `orbinvexa-hub` binary entrypoint — composition root wiring CLI, `orbin.yaml`/`hub.toml`, QUIC server, and console.
 
 use clap::Parser;
 use crypto::Argon2idHasher;
+use proto::NicknamePolicy;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,28 +20,28 @@ use orbinvexa_hub::ports::RelayEndpointPort;
 #[derive(Debug, Parser)]
 #[command(name = "orbinvexa-hub", about = "ORBINVEXA centralized QUIC blind relay server")]
 struct CliArgs {
-    /// Path to optional TOML configuration file (e.g. hub.toml).
-    #[arg(short, long)]
+    /// Path to configuration file (`orbin.yaml`, `.orbin`, or legacy `hub.toml`).
+    #[arg(short, long, env = "ORBINVEXA_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Bind IP address (overrides hub.toml).
-    #[arg(long)]
+    /// Bind IP address (overrides config file).
+    #[arg(long, env = "ORBINVEXA_BIND_IP")]
     bind_ip: Option<IpAddr>,
 
-    /// Bind UDP port for QUIC (overrides hub.toml).
-    #[arg(short = 'p', long)]
+    /// Bind UDP port for QUIC (overrides config file).
+    #[arg(short = 'p', long, env = "ORBINVEXA_BIND_PORT")]
     bind_port: Option<u16>,
 
-    /// Global maximum concurrent peer connections (overrides hub.toml).
-    #[arg(long)]
+    /// Global maximum concurrent peer connections (overrides config file).
+    #[arg(long, env = "ORBINVEXA_MAX_TOTAL_CONNECTIONS")]
     max_total_connections: Option<usize>,
 
-    /// Global maximum peers per channel, e.g. 2 for 1v1 lock or N for 1vN (overrides hub.toml).
-    #[arg(long)]
+    /// Global maximum peers per channel, e.g. 2 for 1v1 lock or N for 1vN (overrides config file).
+    #[arg(long, env = "ORBINVEXA_MAX_PEERS_PER_CHANNEL")]
     max_peers_per_channel: Option<u16>,
 
     /// Require Host master token authentication before creating channels (default: true).
-    #[arg(long)]
+    #[arg(long, env = "ORBINVEXA_REQUIRE_HOST_AUTH")]
     require_host_auth: Option<bool>,
 
     /// Master token for Host authentication (auto-generated if omitted and require_host_auth=true).
@@ -48,7 +49,7 @@ struct CliArgs {
     host_master_token: Option<String>,
 
     /// Require an initial Hub access password for all connecting peers (Host and Node).
-    #[arg(long)]
+    #[arg(long, env = "ORBINVEXA_REQUIRE_HUB_AUTH")]
     require_hub_auth: Option<bool>,
 
     /// Initial Hub access password (hashed with Argon2id in RAM; plaintext is scrubbed).
@@ -74,6 +75,22 @@ struct CliArgs {
     /// Silent-drop ban duration in seconds (default: 30).
     #[arg(long)]
     rate_limit_ban_secs: Option<u64>,
+
+    /// Path to persistent TLS certificate file (PEM/DER). Auto-generated on first run if absent.
+    #[arg(long, env = "ORBINVEXA_TLS_CERT_PATH")]
+    tls_cert_path: Option<PathBuf>,
+
+    /// Path to persistent TLS PKCS#8 private key file (PEM/DER). Auto-generated on first run if absent.
+    #[arg(long, env = "ORBINVEXA_TLS_KEY_PATH")]
+    tls_key_path: Option<PathBuf>,
+
+    /// Force ephemeral in-memory self-signed TLS certificate even if persistent paths are configured.
+    #[arg(long, default_value_t = false)]
+    ephemeral_tls: bool,
+
+    /// Hub nickname visibility policy: `blind` (default, zero-trust) or `hub_visible` (enterprise/IT).
+    #[arg(long, env = "ORBINVEXA_NICKNAME_POLICY")]
+    nickname_policy: Option<NicknamePolicy>,
 }
 
 #[tokio::main]
@@ -86,16 +103,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = CliArgs::parse();
 
-    let file_cfg = match &args.config {
+    let resolved_config_path = match &args.config {
+        Some(path) => Some(path.clone()),
+        None => HubFileConfig::discover_default_path(),
+    };
+
+    let file_cfg = match &resolved_config_path {
         Some(path) => Some(HubFileConfig::load_from_path(path)?),
-        None => {
-            let default_path = PathBuf::from("hub.toml");
-            if default_path.exists() {
-                Some(HubFileConfig::load_from_path(&default_path)?)
-            } else {
-                None
-            }
-        }
+        None => None,
     };
 
     let hasher = Arc::new(Argon2idHasher::new());
@@ -103,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub_config = HubConfig::from_layers(
         file_cfg,
         HubCliOverrides {
+            config_path: resolved_config_path.clone(),
             bind_ip: args.bind_ip,
             bind_port: args.bind_port,
             max_total_connections: args.max_total_connections,
@@ -116,6 +132,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             rate_limit_refill_per_sec: args.rate_limit_refill_per_sec,
             rate_limit_max_auth_strikes: args.rate_limit_max_auth_strikes,
             rate_limit_ban_secs: args.rate_limit_ban_secs,
+            tls_cert_path: args.tls_cert_path,
+            tls_key_path: args.tls_key_path,
+            ephemeral_tls: args.ephemeral_tls,
+            nickname_policy: args.nickname_policy,
         },
         hasher.as_ref(),
     )?;
@@ -132,8 +152,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("============================================================");
     println!(" ORBINVEXA-HUB (QUIC Blind Relay) Started");
     println!(" Listen Addr : {}", quic_server.active_addr());
+    println!(
+        " TLS Mode    : {}",
+        if cert_info.persistent {
+            "persistent"
+        } else {
+            "ephemeral"
+        }
+    );
     println!(" TLS SHA-256 : {}", cert_info.sha256_fingerprint);
     println!(" TLS BLAKE3  : {}", cert_info.blake3_fingerprint);
+    if let Some(cfg_path) = &resolved_config_path {
+        println!(" Config File : {}", cfg_path.display());
+    }
     if hub_config.auto_generated_master_token
         && let Some(token) = hub_config.host_master_token.as_ref()
     {
@@ -143,6 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         " Auth Policy : host_auth={} | hub_auth={}",
         hub_config.require_host_auth, hub_config.require_hub_auth
     );
+    println!(" Nickname Pol: {}", hub_config.nickname_policy);
     println!(
         " Rate Limit  : capacity={} | refill={}/s | strikes={} | ban={}s",
         hub_config.rate_limit_capacity,
@@ -153,7 +185,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if hub_config.local_open {
         println!(" [WARNING]   : --local-open ACTIVE (Host Auth & Hub Auth DISABLED — trusted LAN only!)");
     }
-    println!(" Console     : status | set max_peers <n> | set rate_limit <cap> <refill> | rebind <port> | quit");
+    println!(
+        " Console     : status | kick | close-channel | ban/unban | set max_connections/max_peers/rate_limit | rebind | reload | quit"
+    );
     println!("============================================================");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

@@ -41,6 +41,10 @@ pub enum E2eMsg {
     /// Responder's X25519 public key acknowledging the session handshake.
     HandshakeAck { public_key: [u8; 32] },
 
+    /// Encrypted peer profile exchanged strictly inside Double Ratchet E2E streams.
+    /// Enables zero-trust node discovery by nickname under `NicknamePolicy::Blind`.
+    PeerProfile { nickname: String },
+
     /// Remote command execution request.
     ExecRequest {
         id: u64,
@@ -123,6 +127,10 @@ impl fmt::Debug for E2eMsg {
             Self::HandshakeAck { .. } => f
                 .debug_struct("HandshakeAck")
                 .field("public_key", &"[32 bytes]")
+                .finish(),
+            Self::PeerProfile { .. } => f
+                .debug_struct("PeerProfile")
+                .field("nickname", &"[REDACTED]")
                 .finish(),
             Self::ExecRequest { id, shell, .. } => f
                 .debug_struct("ExecRequest")

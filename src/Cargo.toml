@@ -21,6 +21,8 @@ orbinvexa-client-core = { path = "client/core" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
+base64 = "0.22"
 bincode = "1"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }

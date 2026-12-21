@@ -34,6 +34,10 @@ pub enum ClientError {
     #[error("peer disconnected: {0}")]
     PeerDisconnected(String),
 
+    /// Privacy or security policy rejected the connection (e.g. `--strict-blind` against `hub_visible`).
+    #[error("policy violation: {0}")]
+    PolicyViolation(String),
+
     /// File transfer BLAKE3 verification failed.
     #[error("file integrity mismatch: expected {expected}, actual {actual}")]
     IntegrityMismatch { expected: String, actual: String },
@@ -58,6 +62,7 @@ impl ClientError {
             Self::Remote { code, .. } => *code,
             Self::PeerNotFound(_) => ErrorCode::PeerNotFound,
             Self::PeerDisconnected(_) => ErrorCode::PeerDisconnected,
+            Self::PolicyViolation(_) => ErrorCode::PolicyViolation,
             Self::Crypto(_) | Self::IntegrityMismatch { .. } => ErrorCode::CryptoError,
             Self::Timeout => ErrorCode::Timeout,
             Self::InvalidArgument(_) => ErrorCode::InvalidMessage,

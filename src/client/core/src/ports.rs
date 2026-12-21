@@ -57,6 +57,11 @@ pub trait TransportPort: Send + Sync {
         &self,
     ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>>;
 
+    /// Returns the connected Hub's leaf TLS certificate SHA-256 hex digest, if available.
+    fn peer_cert_sha256_hex(&self) -> Option<String> {
+        None
+    }
+
     /// Closes the underlying transport connection cleanly.
     fn close(&self);
 }

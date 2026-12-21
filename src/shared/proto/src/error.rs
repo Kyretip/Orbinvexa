@@ -21,6 +21,8 @@ pub enum ErrorCode {
     PeerDisconnected = 1006,
     /// Target peer ID does not exist in the channel.
     PeerNotFound = 1007,
+    /// Client or Hub privacy/security policy rejected the connection.
+    PolicyViolation = 1008,
     /// Target file is currently locked by another process.
     FileLocked = 2001,
     /// Requested file or directory does not exist.
@@ -70,4 +72,8 @@ pub enum ProtoError {
         field: &'static str,
         reason: &'static str,
     },
+
+    /// Invite key (`orbx_...`) encoding or decoding failed.
+    #[error("invalid invite key: {0}")]
+    InvalidInviteKey(String),
 }

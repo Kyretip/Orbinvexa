@@ -1,7 +1,8 @@
 //! `orbinvexa-client-core` — Reusable Hexagonal client engine for ORBINVEXA CLI, Node, Web, and GUI.
 //!
 //! Architecture:
-//! - [`domain`]: `HubEndpointConfig`, `TlsPinMode`, `ChannelHandle`, `ExecResult`, `TransferReport`
+//! - [`config`]: Unified `orbin.yaml` / `.orbin` loader + `orbx_` key & CLI/Env precedence resolver
+//! - [`domain`]: `HubEndpointConfig`, `TlsPinMode`, `ServerCapabilitiesInfo`, `ChannelHandle`, `ExecResult`, `TransferReport`
 //! - [`ports`]: `TransportPort`, `RelayStream`, `IncomingRelayStream`
 //! - [`adapters`]: `HubRelayTransport` (`quinn` QUIC TLS 1.3 + fingerprint pinning), wire framing
 //! - [`session`]: `E2eStreamSession` (Double Ratchet per-stream encryption)
@@ -10,6 +11,7 @@
 
 pub mod adapters;
 pub mod client;
+pub mod config;
 pub mod domain;
 pub mod error;
 pub mod ports;
@@ -17,10 +19,14 @@ pub mod session;
 pub mod transfer;
 
 pub use adapters::HubRelayTransport;
-pub use client::OrbinvexaClient;
+pub use client::{HUB_VISIBLE_SECURITY_NOTICE, OrbinvexaClient};
+pub use config::{
+    ClientCliOverrides, ClientConfigSection, ClientFileConfig, ResolvedClientSettings,
+    resolve_client_settings,
+};
 pub use domain::{
-    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig, TlsPinMode,
-    TransferReport,
+    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig,
+    ServerCapabilitiesInfo, TlsPinMode, TransferReport,
 };
 pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};

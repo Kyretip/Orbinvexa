@@ -1,6 +1,8 @@
 //! High-level [`OrbinvexaClient`] facade for CLI, Web, and GUI frontends.
 
-use proto::{ControlMsg, E2eMsg, FsEntry, PeerId, PeerRole, ShellType, StreamType};
+use proto::{
+    ControlMsg, E2eMsg, FsEntry, NicknamePolicy, PeerId, PeerRole, ShellType, StreamType,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,17 +12,24 @@ use zeroize::Zeroize;
 
 use crate::adapters::HubRelayTransport;
 use crate::domain::{
-    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig, TransferReport,
+    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig,
+    ServerCapabilitiesInfo, TransferReport,
 };
 use crate::error::ClientError;
 use crate::ports::TransportPort;
 use crate::session::E2eStreamSession;
 use crate::transfer::{pull_file_over_session, push_file_over_session};
 
-/// Reusable ORBINVEXA Host/Node client orchestrating Hub control-plane, Double Ratchet
-/// command sessions, and isolated file transfer streams.
+/// Exact security notice printed to `stderr` when connecting to a `hub_visible` Hub.
+pub const HUB_VISIBLE_SECURITY_NOTICE: &str =
+    "[SECURITY NOTICE] Connected Hub can observe node nicknames (policy=hub_visible)";
+
+/// Reusable ORBINVEXA Host/Node client orchestrating Hub capabilities negotiation,
+/// control-plane auth/channels, Double Ratchet command sessions, and isolated file transfers.
 pub struct OrbinvexaClient {
     transport: Arc<dyn TransportPort>,
+    capabilities: Option<ServerCapabilitiesInfo>,
+    local_nickname: Option<String>,
     channel: Option<ChannelHandle>,
     chunk_size: usize,
     command_sessions: HashMap<PeerId, E2eStreamSession>,
@@ -28,11 +37,17 @@ pub struct OrbinvexaClient {
 }
 
 impl OrbinvexaClient {
-    /// Connects to an `orbinvexa-hub` over QUIC TLS 1.3 and authenticates if `auth_token`
-    /// or `hub_password` is configured.
+    /// Connects to an `orbinvexa-hub` over QUIC TLS 1.3, enforces mandatory `ServerCapabilities`
+    /// transparency + `--strict-blind` BEFORE transmitting any client data, and authenticates if
+    /// `auth_token` or `hub_password` is configured.
     pub async fn connect_hub(config: HubEndpointConfig) -> Result<Self, ClientError> {
         let transport: Arc<dyn TransportPort> = HubRelayTransport::connect(&config).await?;
-        let client = Self::with_transport(transport);
+        let mut client = Self::with_transport(transport);
+        client.local_nickname = config.nickname.clone();
+
+        // Mandatory transparency & zero-trust policy check BEFORE auth/join.
+        client.negotiate_capabilities(config.strict_blind).await?;
+
         if config.auth_token.is_some() || config.hub_password.is_some() {
             let token = config.auth_token.as_ref().map(|t| t.as_str().to_string());
             let hub_pw = config.hub_password.as_ref().map(|p| p.as_str().to_string());
@@ -45,11 +60,75 @@ impl OrbinvexaClient {
     pub fn with_transport(transport: Arc<dyn TransportPort>) -> Self {
         Self {
             transport,
+            capabilities: None,
+            local_nickname: None,
             channel: None,
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             command_sessions: HashMap::new(),
             next_req_id: AtomicU64::new(1),
         }
+    }
+
+    /// Sets the local peer nickname (`--name`). Under `NicknamePolicy::Blind`, this nickname is
+    /// NEVER sent to the Hub and is exchanged strictly inside Double Ratchet E2E streams.
+    pub fn set_local_nickname(&mut self, nickname: Option<String>) {
+        self.local_nickname = nickname.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Reads the mandatory initial `ControlMsg::ServerCapabilities` from the Hub and enforces
+    /// `--strict-blind` BEFORE sending any client credentials, channel IDs, or nicknames.
+    pub async fn negotiate_capabilities(
+        &mut self,
+        strict_blind: bool,
+    ) -> Result<ServerCapabilitiesInfo, ClientError> {
+        let caps = match self.transport.recv_control().await? {
+            Some(ControlMsg::ServerCapabilities {
+                protocol_version,
+                nickname_policy,
+            }) => ServerCapabilitiesInfo {
+                protocol_version,
+                nickname_policy,
+            },
+            Some(ControlMsg::Error { code, msg }) => {
+                self.transport.close();
+                return Err(ClientError::Remote { code, msg });
+            }
+            other => {
+                self.transport.close();
+                return Err(ClientError::Transport(format!(
+                    "expected initial ServerCapabilities from Hub, got {other:?}"
+                )));
+            }
+        };
+
+        if caps.nickname_policy == NicknamePolicy::HubVisible {
+            if strict_blind {
+                self.transport.close();
+                return Err(ClientError::PolicyViolation(
+                    "connected Hub advertises nickname_policy=hub_visible, rejected by --strict-blind"
+                        .to_string(),
+                ));
+            }
+            // Write transparency notice to stderr so --json stdout stays strictly valid single-line JSON.
+            eprintln!("{HUB_VISIBLE_SECURITY_NOTICE}");
+        }
+
+        self.capabilities = Some(caps);
+        Ok(caps)
+    }
+
+    /// Returns the Hub's negotiated [`ServerCapabilitiesInfo`], if received.
+    #[inline]
+    pub fn server_capabilities(&self) -> Option<ServerCapabilitiesInfo> {
+        self.capabilities
+    }
+
+    /// Returns the active Hub [`NicknamePolicy`] (defaults to `NicknamePolicy::Blind`).
+    #[inline]
+    pub fn nickname_policy(&self) -> NicknamePolicy {
+        self.capabilities
+            .map(|c| c.nickname_policy)
+            .unwrap_or(NicknamePolicy::Blind)
     }
 
     /// Borrows the underlying [`TransportPort`].
@@ -142,6 +221,7 @@ impl OrbinvexaClient {
                     max_peers,
                     chunk_size,
                     known_peers: Vec::new(),
+                    peer_nicknames: HashMap::new(),
                 };
                 self.channel = Some(handle.clone());
                 Ok(handle)
@@ -154,17 +234,25 @@ impl OrbinvexaClient {
     }
 
     /// Joins an existing Hub channel with the specified `role` and optional `password`.
+    ///
+    /// Zero-trust guarantee: under `NicknamePolicy::Blind`, `nickname` on the wire is ALWAYS `None`.
     pub async fn join_channel(
         &mut self,
         channel_id: String,
         mut password: Option<String>,
         role: PeerRole,
     ) -> Result<ChannelHandle, ClientError> {
+        let wire_nickname = match self.nickname_policy() {
+            NicknamePolicy::Blind => None,
+            NicknamePolicy::HubVisible => self.local_nickname.clone(),
+        };
+
         self.transport
             .send_control(ControlMsg::JoinChannel {
                 channel_id: channel_id.clone(),
                 password: password.clone(),
                 role,
+                nickname: wire_nickname,
             })
             .await?;
         if let Some(ref mut p) = password {
@@ -172,6 +260,7 @@ impl OrbinvexaClient {
         }
 
         let mut known_peers: Vec<(PeerId, PeerRole)> = Vec::new();
+        let mut peer_nicknames: HashMap<PeerId, String> = HashMap::new();
 
         // Hub emits PeerJoined for pre-existing peers (sorted ascending by PeerId),
         // followed by our own PeerJoined reply last.
@@ -181,8 +270,12 @@ impl OrbinvexaClient {
                     channel_id: ch,
                     peer_id,
                     role: joined_role,
+                    nickname,
                 }) => {
                     let pid = PeerId::new(peer_id);
+                    if let Some(nick) = nickname {
+                        peer_nicknames.insert(pid, nick);
+                    }
                     if ch == channel_id && joined_role == role {
                         let mut final_self = pid;
                         while let Ok(Ok(Some(msg))) = tokio::time::timeout(
@@ -195,9 +288,13 @@ impl OrbinvexaClient {
                                 ControlMsg::PeerJoined {
                                     peer_id: next_id,
                                     role: next_role,
+                                    nickname: next_nick,
                                     ..
                                 } => {
                                     let next_pid = PeerId::new(next_id);
+                                    if let Some(nick) = next_nick {
+                                        peer_nicknames.insert(next_pid, nick);
+                                    }
                                     if next_role == role {
                                         if known_peers.iter().all(|(id, _)| *id != final_self) {
                                             known_peers.push((final_self, joined_role));
@@ -210,18 +307,21 @@ impl OrbinvexaClient {
                                 ControlMsg::PeerDisconnected { peer_id: disc_id, .. } => {
                                     let disc_pid = PeerId::new(disc_id);
                                     known_peers.retain(|(id, _)| *id != disc_pid);
+                                    peer_nicknames.remove(&disc_pid);
                                 }
                                 _ => {}
                             }
                         }
 
                         known_peers.retain(|(id, _)| *id != final_self);
+                        peer_nicknames.remove(&final_self);
                         let handle = ChannelHandle {
                             channel_id,
                             self_peer_id: final_self,
                             max_peers: 0,
                             chunk_size: self.chunk_size as u32,
                             known_peers,
+                            peer_nicknames,
                         };
                         self.channel = Some(handle.clone());
                         return Ok(handle);
@@ -232,6 +332,7 @@ impl OrbinvexaClient {
                 Some(ControlMsg::PeerDisconnected { peer_id: disc_id, .. }) => {
                     let disc_pid = PeerId::new(disc_id);
                     known_peers.retain(|(id, _)| *id != disc_pid);
+                    peer_nicknames.remove(&disc_pid);
                 }
                 Some(ControlMsg::Error { code, msg }) => {
                     return Err(ClientError::Remote { code, msg });
@@ -265,12 +366,20 @@ impl OrbinvexaClient {
                 return Err(ClientError::Timeout);
             }
             match tokio::time::timeout(remaining, self.transport.recv_control()).await {
-                Ok(Ok(Some(ControlMsg::PeerJoined { peer_id, role, .. }))) => {
+                Ok(Ok(Some(ControlMsg::PeerJoined {
+                    peer_id,
+                    role,
+                    nickname,
+                    ..
+                }))) => {
                     let pid = PeerId::new(peer_id);
-                    if let Some(ch) = &mut self.channel
-                        && ch.known_peers.iter().all(|(id, _)| *id != pid)
-                    {
-                        ch.known_peers.push((pid, role));
+                    if let Some(ch) = &mut self.channel {
+                        if ch.known_peers.iter().all(|(id, _)| *id != pid) {
+                            ch.known_peers.push((pid, role));
+                        }
+                        if let Some(nick) = nickname {
+                            ch.peer_nicknames.insert(pid, nick);
+                        }
                     }
                     if role == expected_role {
                         return Ok(pid);
@@ -280,6 +389,7 @@ impl OrbinvexaClient {
                     let disc_pid = PeerId::new(peer_id);
                     if let Some(ch) = &mut self.channel {
                         ch.known_peers.retain(|(id, _)| *id != disc_pid);
+                        ch.peer_nicknames.remove(&disc_pid);
                     }
                 }
                 Ok(Ok(Some(ControlMsg::Error { code, msg }))) => {
@@ -295,6 +405,162 @@ impl OrbinvexaClient {
                 Err(_) => return Err(ClientError::Timeout),
             }
         }
+    }
+
+    /// Queries a remote peer's encrypted [`E2eMsg::PeerProfile`] over a Double Ratchet `Command`
+    /// stream so nicknames are discovered end-to-end without the Hub ever observing them.
+    pub async fn query_peer_profile(&mut self, target: PeerId) -> Result<Option<String>, ClientError> {
+        let local = self.local_nickname.clone().unwrap_or_default();
+        let session = self.ensure_command_session(target).await?;
+        session
+            .send_msg(&E2eMsg::PeerProfile { nickname: local })
+            .await?;
+
+        match session.recv_msg().await? {
+            Some(E2eMsg::PeerProfile { nickname }) => {
+                let cleaned = nickname.trim().to_string();
+                if cleaned.is_empty() {
+                    Ok(None)
+                } else {
+                    if let Some(ch) = &mut self.channel {
+                        ch.peer_nicknames.insert(target, cleaned.clone());
+                    }
+                    Ok(Some(cleaned))
+                }
+            }
+            Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
+            None => Err(ClientError::PeerDisconnected(format!(
+                "peer {target} disconnected during PeerProfile query"
+            ))),
+            other => Err(ClientError::Transport(format!(
+                "unexpected PeerProfile response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Resolves a target `PeerRole::Node` by its `--name` nickname:
+    /// - Under `hub_visible`, matches Hub-reported nicknames immediately.
+    /// - Under `blind` (default), probes candidate Node peers over encrypted E2E Double Ratchet
+    ///   `PeerProfile` exchanges so the Hub never sees the nickname.
+    pub async fn resolve_node_by_name(
+        &mut self,
+        expected_name: &str,
+        timeout: Duration,
+    ) -> Result<PeerId, ClientError> {
+        let target_name = expected_name.trim();
+        if target_name.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "--node nickname cannot be empty".to_string(),
+            ));
+        }
+
+        // 1. Check already-known nicknames (from HubVisible or previous E2E probes), newest PeerId first.
+        if let Some(pid) = self.find_cached_node_by_name(target_name) {
+            return Ok(pid);
+        }
+
+        // 2. Probe currently known Node peers over E2E Double Ratchet (newest first).
+        let candidates: Vec<PeerId> = self
+            .channel
+            .as_ref()
+            .map(|ch| {
+                let mut nodes: Vec<PeerId> = ch
+                    .known_peers
+                    .iter()
+                    .filter(|(_, role)| *role == PeerRole::Node)
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                nodes.sort_by(|a, b| b.as_u32().cmp(&a.as_u32()));
+                nodes
+            })
+            .unwrap_or_default();
+
+        for pid in candidates {
+            if let Ok(Some(nick)) = self.query_peer_profile(pid).await
+                && nick == target_name
+            {
+                return Ok(pid);
+            }
+        }
+
+        // 3. Wait for newly joining Node peers up to `timeout`.
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ClientError::Remote {
+                    code: proto::ErrorCode::PeerNotFound,
+                    msg: format!("no active node named '{target_name}' found in channel"),
+                });
+            }
+            match tokio::time::timeout(remaining, self.transport.recv_control()).await {
+                Ok(Ok(Some(ControlMsg::PeerJoined {
+                    peer_id,
+                    role,
+                    nickname,
+                    ..
+                }))) => {
+                    let pid = PeerId::new(peer_id);
+                    if let Some(ch) = &mut self.channel {
+                        if ch.known_peers.iter().all(|(id, _)| *id != pid) {
+                            ch.known_peers.push((pid, role));
+                        }
+                        if let Some(ref nick) = nickname {
+                            ch.peer_nicknames.insert(pid, nick.clone());
+                        }
+                    }
+                    if role == PeerRole::Node {
+                        if nickname.as_deref() == Some(target_name) {
+                            return Ok(pid);
+                        }
+                        if nickname.is_none()
+                            && let Ok(Some(e2e_nick)) = self.query_peer_profile(pid).await
+                            && e2e_nick == target_name
+                        {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                Ok(Ok(Some(ControlMsg::PeerDisconnected { peer_id, .. }))) => {
+                    let disc_pid = PeerId::new(peer_id);
+                    if let Some(ch) = &mut self.channel {
+                        ch.known_peers.retain(|(id, _)| *id != disc_pid);
+                        ch.peer_nicknames.remove(&disc_pid);
+                    }
+                }
+                Ok(Ok(Some(ControlMsg::Error { code, msg }))) => {
+                    return Err(ClientError::Remote { code, msg });
+                }
+                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(None)) => {
+                    return Err(ClientError::PeerDisconnected(
+                        "hub control stream closed while searching for node".to_string(),
+                    ));
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(ClientError::Remote {
+                        code: proto::ErrorCode::PeerNotFound,
+                        msg: format!("no active node named '{target_name}' found in channel"),
+                    });
+                }
+            }
+        }
+    }
+
+    fn find_cached_node_by_name(&self, target_name: &str) -> Option<PeerId> {
+        let ch = self.channel.as_ref()?;
+        ch.known_peers
+            .iter()
+            .filter(|(_, role)| *role == PeerRole::Node)
+            .filter(|(pid, _)| {
+                ch.peer_nicknames
+                    .get(pid)
+                    .map(|n| n.as_str() == target_name)
+                    .unwrap_or(false)
+            })
+            .map(|(pid, _)| *pid)
+            .max_by_key(|pid| pid.as_u32())
     }
 
     /// Overrides the file transfer chunk size (default `256 KiB`).
