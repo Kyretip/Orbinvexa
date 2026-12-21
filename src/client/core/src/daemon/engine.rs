@@ -84,6 +84,8 @@ struct DaemonShared {
     channel_id: String,
     self_peer_id: PeerId,
     nickname_policy: NicknamePolicy,
+    idle_session_timeout_secs: Option<u64>,
+    evict_idle_under_pressure: bool,
     local_nickname: Option<String>,
     default_chunk_size: usize,
     started_at_ms: u64,
@@ -228,6 +230,10 @@ async fn finish_daemon_startup(
     config: DaemonStartConfig,
 ) -> Result<RunningDaemon, ClientError> {
     let nickname_policy = client.nickname_policy();
+    let (idle_session_timeout_secs, evict_idle_under_pressure) = client
+        .server_capabilities()
+        .map(|c| (c.idle_session_timeout_secs, c.evict_idle_under_pressure))
+        .unwrap_or((None, true));
     let channel_pw_for_invite: Option<String>;
 
     let handle: ChannelHandle = match &config.channel_mode {
@@ -338,6 +344,8 @@ async fn finish_daemon_startup(
         channel_id: handle.channel_id,
         self_peer_id: handle.self_peer_id,
         nickname_policy,
+        idle_session_timeout_secs,
+        evict_idle_under_pressure,
         local_nickname: config.endpoint.nickname,
         default_chunk_size: effective_chunk.max(DEFAULT_TRANSFER_CHUNK_SIZE.min(effective_chunk)),
         started_at_ms,
@@ -669,6 +677,8 @@ async fn build_status_report(shared: &DaemonShared) -> DaemonStatusReport {
         channel_id: shared.channel_id.clone(),
         self_peer_id: shared.self_peer_id.as_u32(),
         nickname_policy: shared.nickname_policy,
+        idle_session_timeout_secs: shared.idle_session_timeout_secs,
+        evict_idle_under_pressure: shared.evict_idle_under_pressure,
         started_at_ms: shared.started_at_ms,
         uptime_ms: shared.started_instant.elapsed().as_millis() as u64,
         invite_key: shared

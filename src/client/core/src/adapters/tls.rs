@@ -15,11 +15,23 @@ use crate::error::ClientError;
 /// ALPN protocol identifier matching `orbinvexa-hub`.
 pub const ORBINVEXA_ALPN: &[u8] = b"orbinvexa/1";
 
-/// QUIC client keep-alive interval matching Hub (1s).
-const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// QUIC client keep-alive interval matching Hub (10s) for brief network glitch resilience.
+pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// QUIC client max idle timeout matching Hub (3s).
-const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// QUIC client max idle timeout matching Hub (30s).
+pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-stream QUIC receive window (1 MiB) providing symmetric backpressure.
+pub const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 1024 * 1024;
+
+/// Per-connection QUIC receive window (4 MiB).
+pub const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Maximum concurrent bidirectional streams per connection.
+pub const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 64;
+
+/// Maximum concurrent unidirectional streams per connection.
+pub const QUIC_MAX_CONCURRENT_UNI_STREAMS: u32 = 32;
 
 #[derive(Debug)]
 struct PinnedCertVerifier {
@@ -128,6 +140,10 @@ pub fn build_quic_client_config(pin_mode: TlsPinMode) -> Result<quinn::ClientCon
     let idle = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT)
         .map_err(|err| ClientError::Transport(format!("invalid idle timeout: {err}")))?;
     transport.max_idle_timeout(Some(idle));
+    transport.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES));
+    transport.receive_window(quinn::VarInt::from_u32(QUIC_CONNECTION_RECEIVE_WINDOW_BYTES));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(QUIC_MAX_CONCURRENT_BIDI_STREAMS));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(QUIC_MAX_CONCURRENT_UNI_STREAMS));
     client_cfg.transport_config(Arc::new(transport));
 
     Ok(client_cfg)

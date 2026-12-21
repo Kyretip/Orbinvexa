@@ -169,6 +169,8 @@ impl InMemoryBlindHub {
         let _ = ctrl_tx.send(ControlMsg::ServerCapabilities {
             protocol_version: PROTOCOL_VERSION,
             nickname_policy: self.nickname_policy,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
         });
 
         self.peers.lock().expect("peers lock").insert(
@@ -819,6 +821,8 @@ async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses
     let mock_vis = MockTransport::new(vec![ControlMsg::ServerCapabilities {
         protocol_version: PROTOCOL_VERSION,
         nickname_policy: NicknamePolicy::HubVisible,
+        idle_session_timeout_secs: None,
+        evict_idle_under_pressure: true,
     }]);
     let mut client_strict = OrbinvexaClient::with_transport(Arc::clone(&mock_vis) as _);
     client_strict.set_local_nickname(Some("NEVER_LEAK_NICK".to_string()));
@@ -835,6 +839,8 @@ async fn strict_blind_rejects_hub_visible_before_sending_nickname_and_blind_uses
         ControlMsg::ServerCapabilities {
             protocol_version: PROTOCOL_VERSION,
             nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
         },
         ControlMsg::PeerJoined {
             channel_id: "ch_blind".to_string(),
@@ -1287,4 +1293,47 @@ async fn stale_daemon_json_auto_recovery_and_stateless_fallback() {
     stateless_host.close();
     node_task.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn server_capabilities_and_status_serde_backward_compat() {
+    // Legacy JSON without Phase 10A idle policy fields must deserialize cleanly via #[serde(default)]
+    let legacy_ctrl_json =
+        r#"{"ServerCapabilities":{"protocol_version":1,"nickname_policy":"blind"}}"#;
+    let ctrl: ControlMsg =
+        serde_json::from_str(legacy_ctrl_json).expect("legacy ControlMsg JSON");
+    assert_eq!(
+        ctrl,
+        ControlMsg::ServerCapabilities {
+            protocol_version: 1,
+            nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
+        }
+    );
+
+    let legacy_caps_json = r#"{"protocol_version":1,"nickname_policy":"hub_visible"}"#;
+    let caps: crate::domain::ServerCapabilitiesInfo =
+        serde_json::from_str(legacy_caps_json).expect("legacy ServerCapabilitiesInfo JSON");
+    assert_eq!(caps.protocol_version, 1);
+    assert_eq!(caps.nickname_policy, NicknamePolicy::HubVisible);
+    assert_eq!(caps.idle_session_timeout_secs, None);
+    assert!(caps.evict_idle_under_pressure);
+
+    let legacy_report_json = r#"{
+        "pid": 1234,
+        "addr": "127.0.0.1:50000",
+        "hub": "127.0.0.1:4433",
+        "channel_id": "ch_legacy",
+        "self_peer_id": 1,
+        "nickname_policy": "blind",
+        "started_at_ms": 1000,
+        "uptime_ms": 500,
+        "invite_key": null,
+        "nodes": []
+    }"#;
+    let report: crate::daemon::DaemonStatusReport =
+        serde_json::from_str(legacy_report_json).expect("legacy DaemonStatusReport JSON");
+    assert_eq!(report.idle_session_timeout_secs, None);
+    assert!(report.evict_idle_under_pressure);
 }

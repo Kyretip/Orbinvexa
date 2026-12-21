@@ -569,14 +569,20 @@ pub fn format_up_output(report: &DaemonStatusReport) -> String {
 }
 
 pub fn format_status_output(report: &DaemonStatusReport) -> String {
+    let idle_timeout = match report.idle_session_timeout_secs {
+        Some(secs) => format!("{secs}s"),
+        None => "none".to_string(),
+    };
     let mut out = format!(
-        "daemon=online pid={} ipc={}\nhub={} channel_id={} peer_id={} nickname_policy={} uptime_ms={}\nnodes={}",
+        "daemon=online pid={} ipc={}\nhub={} channel_id={} peer_id={} nickname_policy={} idle_session_timeout={} evict_idle_under_pressure={} uptime_ms={}\nnodes={}",
         report.pid,
         report.addr,
         report.hub,
         report.channel_id,
         report.self_peer_id,
         report.nickname_policy,
+        idle_timeout,
+        report.evict_idle_under_pressure,
         report.uptime_ms,
         report.nodes.len()
     );

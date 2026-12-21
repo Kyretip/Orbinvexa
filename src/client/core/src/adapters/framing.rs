@@ -33,7 +33,7 @@ pub async fn read_control_frame<R: AsyncRead + Unpin>(
         return Ok(None);
     };
     let codec = BincodeCodec::with_limit(MAX_CONTROL_FRAME_BYTES as u64);
-    Ok(Some(codec.decode(&payload)?))
+    Ok(Some(codec.decode_control_compat(&payload)?))
 }
 
 /// Writes the 5-byte blind relay prefix `[PeerId (4B BE)][StreamType (1B)]`.
