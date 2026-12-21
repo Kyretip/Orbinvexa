@@ -6,6 +6,9 @@ pub mod peer;
 pub mod status;
 
 pub use channel::{Channel, ChannelPasswordHash, ChannelRules};
-pub use config::{HubCliOverrides, HubConfig, HubFileConfig, MasterToken, SharedHubConfig};
+pub use config::{
+    HubCliOverrides, HubConfig, HubFileConfig, MasterToken, SharedHubConfig,
+    default_max_concurrent_kdf,
+};
 pub use peer::Peer;
-pub use status::{ChannelStatusSummary, HubStatusSnapshot, PeerStatusSummary};
+pub use status::{ChannelStatusSummary, HubStatusSnapshot, PeerStatusSummary, PressureLevel};

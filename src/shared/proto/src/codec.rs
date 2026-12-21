@@ -3,9 +3,18 @@
 use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::control::ControlMsg;
+use crate::control::{ControlMsg, NicknamePolicy, default_evict_idle_under_pressure};
 use crate::e2e::E2eMsg;
 use crate::error::ProtoError;
+
+/// Wire layout of legacy `ControlMsg::ServerCapabilities` (pre-Phase 10A) in fixed-int bincode:
+/// `[variant: u32 = 0][protocol_version: u16][nickname_policy: u32]`.
+#[derive(serde::Deserialize)]
+struct LegacyServerCapabilitiesWire {
+    variant: u32,
+    protocol_version: u16,
+    nickname_policy: NicknamePolicy,
+}
 
 /// Default maximum encoded message size (16 MiB) to defend against allocation DoS.
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -44,6 +53,27 @@ impl BincodeCodec {
             .with_fixint_encoding()
             .with_limit(self.max_bytes)
             .reject_trailing_bytes()
+    }
+    /// Decodes a [`ControlMsg`] with backward compatibility for legacy pre-10A
+    /// `ServerCapabilities` wire payloads (which omitted idle policy fields).
+    pub fn decode_control_compat(&self, bytes: &[u8]) -> Result<ControlMsg, ProtoError> {
+        match self.decode::<ControlMsg>(bytes) {
+            Ok(msg) => Ok(msg),
+            Err(primary_err) => {
+                if bytes.len() == 10
+                    && let Ok(legacy) = self.decode::<LegacyServerCapabilitiesWire>(bytes)
+                    && legacy.variant == 0
+                {
+                    return Ok(ControlMsg::ServerCapabilities {
+                        protocol_version: legacy.protocol_version,
+                        nickname_policy: legacy.nickname_policy,
+                        idle_session_timeout_secs: None,
+                        evict_idle_under_pressure: default_evict_idle_under_pressure(),
+                    });
+                }
+                Err(primary_err)
+            }
+        }
     }
 }
 
@@ -86,9 +116,9 @@ pub fn encode_control(msg: &ControlMsg) -> Result<Vec<u8>, ProtoError> {
     BincodeCodec::default().encode(msg)
 }
 
-/// Decodes a [`ControlMsg`] using the default bounded [`BincodeCodec`].
+/// Decodes a [`ControlMsg`] using the default bounded [`BincodeCodec`] with legacy fallback.
 pub fn decode_control(bytes: &[u8]) -> Result<ControlMsg, ProtoError> {
-    BincodeCodec::default().decode(bytes)
+    BincodeCodec::default().decode_control_compat(bytes)
 }
 
 /// Encodes an [`E2eMsg`] using the default bounded [`BincodeCodec`].

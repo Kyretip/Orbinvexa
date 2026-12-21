@@ -20,7 +20,7 @@ pub use codec::{
     BincodeCodec, DEFAULT_MAX_MESSAGE_BYTES, MessageCodec, decode_control, decode_e2e,
     encode_control, encode_e2e,
 };
-pub use control::{ControlMsg, NicknamePolicy, PeerRole};
+pub use control::{ControlMsg, NicknamePolicy, PeerRole, default_evict_idle_under_pressure};
 pub use e2e::{E2eMsg, FsEntry, ShellType};
 pub use envelope::{ENVELOPE_HEADER_LEN, Envelope, StreamType};
 pub use error::{ErrorCode, ProtoError};

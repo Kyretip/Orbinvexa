@@ -54,6 +54,12 @@ impl FromStr for NicknamePolicy {
     }
 }
 
+/// Default value for `evict_idle_under_pressure` when deserializing legacy payloads.
+#[inline]
+pub const fn default_evict_idle_under_pressure() -> bool {
+    true
+}
+
 /// Control-plane messages exchanged between Clients and `orbinvexa-hub`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMsg {
@@ -62,6 +68,12 @@ pub enum ControlMsg {
     ServerCapabilities {
         protocol_version: u16,
         nickname_policy: NicknamePolicy,
+        /// Optional hard idle timeout (seconds) after which silent sessions are disconnected.
+        #[serde(default)]
+        idle_session_timeout_secs: Option<u64>,
+        /// Whether the Hub evicts longest-idle sessions under critical (`Red` / 90%+) capacity pressure.
+        #[serde(default = "default_evict_idle_under_pressure")]
+        evict_idle_under_pressure: bool,
     },
 
     /// Initial authentication request (optional Host authorization token and Hub access password).
@@ -124,10 +136,14 @@ impl fmt::Debug for ControlMsg {
             Self::ServerCapabilities {
                 protocol_version,
                 nickname_policy,
+                idle_session_timeout_secs,
+                evict_idle_under_pressure,
             } => f
                 .debug_struct("ServerCapabilities")
                 .field("protocol_version", protocol_version)
                 .field("nickname_policy", nickname_policy)
+                .field("idle_session_timeout_secs", idle_session_timeout_secs)
+                .field("evict_idle_under_pressure", evict_idle_under_pressure)
                 .finish(),
             Self::AuthRequest {
                 token,

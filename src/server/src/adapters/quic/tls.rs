@@ -21,11 +21,47 @@ use crate::error::HubError;
 /// ALPN protocol identifier negotiated over QUIC TLS 1.3.
 pub const ORBINVEXA_ALPN: &[u8] = b"orbinvexa/1";
 
-/// QUIC transport keep-alive interval (1 second).
-pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Default QUIC transport keep-alive interval (10 seconds) for brief network glitch resilience.
+pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// QUIC transport maximum idle timeout (3 seconds) for rapid disconnect detection.
-pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default QUIC transport maximum idle timeout (30 seconds).
+pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Strict per-stream QUIC receive window (1 MiB) so slow receivers backpressure senders without Hub RAM bloat.
+pub const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 1024 * 1024;
+
+/// Per-connection QUIC receive window cap (4 MiB).
+pub const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Maximum concurrent bidirectional streams per peer connection.
+pub const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 64;
+
+/// Maximum concurrent unidirectional streams per peer connection.
+pub const QUIC_MAX_CONCURRENT_UNI_STREAMS: u32 = 32;
+
+/// Overridable QUIC transport tuning parameters (defaults to production 10s/30s + 1 MiB/4 MiB bounds).
+#[derive(Debug, Clone, Copy)]
+pub struct QuicTransportTuning {
+    pub keep_alive_interval: Duration,
+    pub max_idle_timeout: Duration,
+    pub stream_receive_window: u32,
+    pub receive_window: u32,
+    pub max_concurrent_bidi_streams: u32,
+    pub max_concurrent_uni_streams: u32,
+}
+
+impl Default for QuicTransportTuning {
+    fn default() -> Self {
+        Self {
+            keep_alive_interval: QUIC_KEEP_ALIVE_INTERVAL,
+            max_idle_timeout: QUIC_MAX_IDLE_TIMEOUT,
+            stream_receive_window: QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+            receive_window: QUIC_CONNECTION_RECEIVE_WINDOW_BYTES,
+            max_concurrent_bidi_streams: QUIC_MAX_CONCURRENT_BIDI_STREAMS,
+            max_concurrent_uni_streams: QUIC_MAX_CONCURRENT_UNI_STREAMS,
+        }
+    }
+}
 
 /// Public certificate metadata printed on Hub startup for client pinning.
 #[derive(Debug, Clone)]
@@ -46,13 +82,24 @@ pub struct TlsCertInfo {
 pub fn generate_self_signed_server_config(
     subject_alt_names: Vec<String>,
 ) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
+    generate_self_signed_server_config_with_tuning(
+        subject_alt_names,
+        QuicTransportTuning::default(),
+    )
+}
+
+/// Generates an ephemeral self-signed `quinn::ServerConfig` with custom [`QuicTransportTuning`].
+pub fn generate_self_signed_server_config_with_tuning(
+    subject_alt_names: Vec<String>,
+    tuning: QuicTransportTuning,
+) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
     let certified = rcgen::generate_simple_self_signed(subject_alt_names)
         .map_err(|err| HubError::Tls(format!("rcgen self-signed cert failed: {err}")))?;
 
     let cert_der_bytes = certified.cert.der().to_vec();
     let mut key_der_bytes = certified.key_pair.serialize_der();
 
-    build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, false)
+    build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, false, tuning)
 }
 
 /// Loads an existing TLS certificate/key pair from disk, or generates and persists a new one
@@ -63,6 +110,21 @@ pub fn load_or_create_persistent_server_config(
     cert_path: &Path,
     key_path: &Path,
     subject_alt_names: Vec<String>,
+) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
+    load_or_create_persistent_server_config_with_tuning(
+        cert_path,
+        key_path,
+        subject_alt_names,
+        QuicTransportTuning::default(),
+    )
+}
+
+/// Loads or creates a persistent TLS `quinn::ServerConfig` with custom [`QuicTransportTuning`].
+pub fn load_or_create_persistent_server_config_with_tuning(
+    cert_path: &Path,
+    key_path: &Path,
+    subject_alt_names: Vec<String>,
+    tuning: QuicTransportTuning,
 ) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
     let cert_exists = cert_path.exists();
     let key_exists = key_path.exists();
@@ -87,7 +149,7 @@ pub fn load_or_create_persistent_server_config(
             key_raw.zeroize();
             let mut key_der_bytes = key_der_res?;
 
-            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true)
+            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true, tuning)
         }
         (false, false) => {
             let certified = rcgen::generate_simple_self_signed(subject_alt_names)
@@ -143,7 +205,7 @@ pub fn load_or_create_persistent_server_config(
             let cert_der_bytes = certified.cert.der().to_vec();
             let mut key_der_bytes = certified.key_pair.serialize_der();
 
-            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true)
+            build_quinn_server_config(cert_der_bytes, &mut key_der_bytes, true, tuning)
         }
         (true, false) | (false, true) => Err(HubError::Tls(format!(
             "partial persistent TLS keypair detected (cert exists={cert_exists}, key exists={key_exists}); provide both or remove the orphan file"
@@ -156,6 +218,7 @@ fn build_quinn_server_config(
     cert_der_bytes: Vec<u8>,
     key_der_bytes: &mut Vec<u8>,
     persistent: bool,
+    tuning: QuicTransportTuning,
 ) -> Result<(quinn::ServerConfig, TlsCertInfo), HubError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -183,10 +246,18 @@ fn build_quinn_server_config(
 
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
-    let idle_timeout = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT)
+    transport.keep_alive_interval(Some(tuning.keep_alive_interval));
+    let idle_timeout = quinn::IdleTimeout::try_from(tuning.max_idle_timeout)
         .map_err(|err| HubError::Transport(format!("invalid idle timeout: {err}")))?;
     transport.max_idle_timeout(Some(idle_timeout));
+    transport.stream_receive_window(quinn::VarInt::from_u32(tuning.stream_receive_window));
+    transport.receive_window(quinn::VarInt::from_u32(tuning.receive_window));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
+        tuning.max_concurrent_bidi_streams,
+    ));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(
+        tuning.max_concurrent_uni_streams,
+    ));
     server_config.transport_config(Arc::new(transport));
 
     Ok((

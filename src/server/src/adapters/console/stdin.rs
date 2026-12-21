@@ -119,8 +119,16 @@ pub async fn execute_console_command(
     match cmd {
         ConsoleCommand::Status => {
             let snap = hub.status_snapshot(endpoint.active_addr());
+            let bulk_cap = match snap.bulk_cap_mbps {
+                Some(mbps) => format!("{mbps} Mbps"),
+                None => "unlimited".to_string(),
+            };
+            let idle_timeout = match snap.idle_session_timeout_secs {
+                Some(secs) => format!("{secs}s"),
+                None => "none".to_string(),
+            };
             let mut out = format!(
-                "Hub Status:\n  Active Bind : {}\n  Connections : {}/{}\n  Global Limit: {} peers/channel\n  Auth Policy : host_auth={} hub_auth={}\n  Nickname Pol: {}\n  Rate Limit  : capacity={} refill={}/s\n  Banned IPs  : {}\n  Channels    : {}",
+                "Hub Status:\n  Active Bind : {}\n  Connections : {}/{}\n  Global Limit: {} peers/channel\n  Auth Policy : host_auth={} hub_auth={}\n  Nickname Pol: {}\n  Rate Limit  : capacity={} refill={}/s\n  Pressure    : {} (express={} bulk={} evicted_idle={})\n  Shield/QoS  : max_kdf={} bulk_cap={} idle_timeout={} evict_under_pressure={}\n  Banned IPs  : {}\n  Channels    : {}",
                 snap.bind_addr,
                 snap.active_connections,
                 snap.max_total_connections,
@@ -130,6 +138,14 @@ pub async fn execute_console_command(
                 snap.nickname_policy,
                 snap.rate_limit_capacity,
                 snap.rate_limit_refill_per_sec,
+                snap.pressure_level,
+                snap.active_express_streams,
+                snap.active_bulk_streams,
+                snap.evicted_idle_connections,
+                snap.max_concurrent_kdf,
+                bulk_cap,
+                idle_timeout,
+                snap.evict_idle_under_pressure,
                 if snap.banned_ips.is_empty() {
                     "none".to_string()
                 } else {

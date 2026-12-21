@@ -59,10 +59,14 @@ fn control_msg_all_variants_roundtrip() {
         ControlMsg::ServerCapabilities {
             protocol_version: PROTOCOL_VERSION,
             nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
         },
         ControlMsg::ServerCapabilities {
             protocol_version: PROTOCOL_VERSION,
             nickname_policy: NicknamePolicy::HubVisible,
+            idle_session_timeout_secs: Some(300),
+            evict_idle_under_pressure: false,
         },
         ControlMsg::AuthRequest {
             token: Some("host-secret-token".to_string()),
@@ -337,4 +341,41 @@ fn invite_key_encode_decode_roundtrip_and_rejection() {
         Err(ProtoError::InvalidInviteKey(_))
     ));
     assert!(InviteKey::new("127.0.0.1:4433", PinKind::Sha256, "short", "ch1", None, None).is_err());
+}
+
+#[test]
+fn server_capabilities_backward_compat_bincode_legacy_payload() {
+    // Legacy pre-10A wire layout: [variant: u32 LE = 0][protocol_version: u16 LE = 1][nickname_policy: u32 LE]
+    let mut legacy_blind = Vec::with_capacity(10);
+    legacy_blind.extend_from_slice(&0u32.to_le_bytes());
+    legacy_blind.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    legacy_blind.extend_from_slice(&0u32.to_le_bytes()); // NicknamePolicy::Blind
+
+    let decoded_blind = decode_control(&legacy_blind).expect("decode legacy blind capabilities");
+    assert_eq!(
+        decoded_blind,
+        ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
+        }
+    );
+
+    let mut legacy_visible = Vec::with_capacity(10);
+    legacy_visible.extend_from_slice(&0u32.to_le_bytes());
+    legacy_visible.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    legacy_visible.extend_from_slice(&1u32.to_le_bytes()); // NicknamePolicy::HubVisible
+
+    let decoded_visible =
+        decode_control(&legacy_visible).expect("decode legacy hub_visible capabilities");
+    assert_eq!(
+        decoded_visible,
+        ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: NicknamePolicy::HubVisible,
+            idle_session_timeout_secs: None,
+            evict_idle_under_pressure: true,
+        }
+    );
 }

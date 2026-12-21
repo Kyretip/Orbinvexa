@@ -41,6 +41,10 @@ pub enum ErrorCode {
     Timeout = 4002,
     /// Unclassified internal error.
     InternalError = 5000,
+    /// Server verification/processing queue is temporarily saturated; client should retry shortly.
+    ServerBusy = 1009,
+    /// Connection was evicted due to configured idle timeout or critical Hub load pressure.
+    IdleEvicted = 1010,
 }
 
 /// Local errors produced during protocol framing or serialization.

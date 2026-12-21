@@ -80,6 +80,7 @@ async fn open_control_and_read_caps(
         Some(ControlMsg::ServerCapabilities {
             protocol_version,
             nickname_policy,
+            ..
         }) => {
             assert_eq!(protocol_version, PROTOCOL_VERSION);
             nickname_policy
@@ -1207,4 +1208,594 @@ rate_limit_refill_per_sec: 15.0
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn express_vs_bulk_qos_isolation_under_mixed_load_and_retry() {
+    use crate::domain::PressureLevel;
+
+    // Configure Hub with a modest Bulk cap (4 Mbps = 500 KiB/s) so parallel 1 MiB Bulk transfers
+    // take > 2 seconds while Express streams (< 256 KiB) must stay unthrottled and fast.
+    let cfg = HubConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bind_port: 0,
+        max_total_connections: 32,
+        max_peers_per_channel: 8,
+        require_host_auth: false,
+        host_master_token: None,
+        auto_generated_master_token: false,
+        require_hub_auth: false,
+        hub_password_hash: None,
+        local_open: true,
+        bulk_cap_mbps: Some(4.0),
+        ..HubConfig::default()
+    };
+    let (hub, server) = build_fast_test_hub_with_config(cfg);
+    let addr = server.active_addr();
+    let client_ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    // Connect Host (Peer A) and Node (Peer B)
+    let c_host = client_ep
+        .connect(addr, "localhost")
+        .expect("connect host")
+        .await
+        .expect("handshake host");
+    let (mut hs, mut hr, _) = open_control_and_read_caps(&c_host).await;
+    write_control_frame(
+        &mut hs,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create channel");
+    let (channel_id, _host_id) = match read_control_frame(&mut hr).await.expect("created") {
+        Some(ControlMsg::ChannelCreated {
+            channel_id,
+            peer_id,
+            ..
+        }) => (channel_id, PeerId::new(peer_id)),
+        other => panic!("expected ChannelCreated, got {other:?}"),
+    };
+
+    // Enable Yellow pressure briefly to verify stateless QUIC Retry works seamlessly for a real peer!
+    hub.pressure().set_forced_min_level(PressureLevel::Yellow);
+    let c_node = client_ep
+        .connect(addr, "localhost")
+        .expect("connect node under retry")
+        .await
+        .expect("handshake node after stateless retry");
+    hub.pressure().set_forced_min_level(PressureLevel::Green);
+
+    let (mut ns, mut nr, _) = open_control_and_read_caps(&c_node).await;
+    write_control_frame(
+        &mut ns,
+        &ControlMsg::JoinChannel {
+            channel_id: channel_id.clone(),
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join node");
+    // Host receives PeerJoined notification for the newly joined Node.
+    let node_id = match read_control_frame(&mut hr).await.expect("host sees node join") {
+        Some(ControlMsg::PeerJoined {
+            peer_id,
+            role: PeerRole::Node,
+            ..
+        }) => PeerId::new(peer_id),
+        other => panic!("expected PeerJoined(Node) on host ctrl stream, got {other:?}"),
+    };
+    let _ = read_control_frame(&mut nr).await;
+
+    // Node acceptor echoes small Express streams immediately and hashes large Bulk streams.
+    let node_conn = c_node.clone();
+    let node_loop = tokio::spawn(async move {
+        while let Ok((mut send, mut recv)) = node_conn.accept_bi().await {
+            tokio::spawn(async move {
+                let Ok((_src, stream_type)) = read_relay_header(&mut recv).await else {
+                    return;
+                };
+                match stream_type {
+                    StreamType::Command => {
+                        let mut data = Vec::new();
+                        if recv.read_to_end(64 * 1024).await.map(|v| data = v).is_ok() {
+                            let _ = send.write_all(&data).await;
+                            let _ = send.finish();
+                        }
+                    }
+                    StreamType::FileTransfer => {
+                        let mut hasher = crypto::StreamingHasher::new();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        loop {
+                            match recv.read(&mut buf).await {
+                                Ok(Some(n)) => hasher.update(&buf[..n]),
+                                Ok(None) => break,
+                                Err(_) => return,
+                            }
+                        }
+                        let digest = hasher.finalize();
+                        let _ = send.write_all(digest.as_bytes()).await;
+                        let _ = send.finish();
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    // Launch 2 parallel 768 KiB Bulk uploads (total 1.5 MiB -> crosses 256 KiB threshold into Bulk cap)
+    let bulk_payload = Arc::new(vec![0x5Au8; 768 * 1024]);
+    let expected_digest = *crypto::hash_bytes(&bulk_payload).as_bytes();
+    let bulk_start = std::time::Instant::now();
+    let mut bulk_tasks = Vec::new();
+    for _ in 0..2 {
+        let conn = c_host.clone();
+        let data = Arc::clone(&bulk_payload);
+        bulk_tasks.push(tokio::spawn(async move {
+            let (mut send, mut recv) = conn.open_bi().await.expect("open bulk bi");
+            write_relay_header(&mut send, node_id, StreamType::FileTransfer)
+                .await
+                .expect("write bulk hdr");
+            send.write_all(&data).await.expect("write bulk payload");
+            send.finish().expect("finish bulk");
+            let mut ack = [0u8; 32];
+            recv.read_exact(&mut ack).await.expect("read bulk digest");
+            assert_eq!(ack, expected_digest);
+        }));
+    }
+
+    // Give Bulk streams a short head start so they cross 256 KiB and engage Bulk pacing.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Fire 10 Express command streams concurrently while Bulk streams are actively throttled.
+    let express_start = std::time::Instant::now();
+    let mut express_tasks = Vec::new();
+    for i in 0..10u32 {
+        let conn = c_host.clone();
+        express_tasks.push(tokio::spawn(async move {
+            let (mut send, mut recv) = conn.open_bi().await.expect("open express bi");
+            write_relay_header(&mut send, node_id, StreamType::Command)
+                .await
+                .expect("write express hdr");
+            let msg = format!("express-ping-{i:02}");
+            send.write_all(msg.as_bytes())
+                .await
+                .expect("write express payload");
+            send.finish().expect("finish express");
+            let echoed = recv
+                .read_to_end(4096)
+                .await
+                .expect("read express echo");
+            assert_eq!(echoed, msg.as_bytes());
+        }));
+    }
+    for t in express_tasks {
+        t.await.expect("express task ok");
+    }
+    let express_elapsed = express_start.elapsed();
+
+    for t in bulk_tasks {
+        t.await.expect("bulk task ok");
+    }
+    let bulk_elapsed = bulk_start.elapsed();
+
+    // Express burst must finish significantly faster than capped Bulk transfers with 0 drops.
+    assert!(
+        express_elapsed < Duration::from_secs(2),
+        "express burst should remain responsive (took {express_elapsed:?})"
+    );
+    assert!(
+        bulk_elapsed > Duration::from_millis(700),
+        "bulk cap (4 Mbps) should pace 1.5 MiB bulk transfers (took {bulk_elapsed:?})"
+    );
+    assert!(
+        express_elapsed < bulk_elapsed,
+        "express ({express_elapsed:?}) must outpace capped bulk ({bulk_elapsed:?})"
+    );
+
+    node_loop.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn fast_sender_to_slow_receiver_backpressure_completes_intact() {
+    let (_hub, server) = build_fast_test_hub(4);
+    let addr = server.active_addr();
+    let client_ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    let c_sender = client_ep
+        .connect(addr, "localhost")
+        .expect("connect sender")
+        .await
+        .expect("handshake sender");
+    let (mut ss, mut sr, _) = open_control_and_read_caps(&c_sender).await;
+    write_control_frame(
+        &mut ss,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create");
+    let channel_id = match read_control_frame(&mut sr).await.expect("created") {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("expected ChannelCreated, got {other:?}"),
+    };
+
+    let c_slow = client_ep
+        .connect(addr, "localhost")
+        .expect("connect slow")
+        .await
+        .expect("handshake slow");
+    let (mut rs, mut rr, _) = open_control_and_read_caps(&c_slow).await;
+    write_control_frame(
+        &mut rs,
+        &ControlMsg::JoinChannel {
+            channel_id,
+            password: None,
+            role: PeerRole::Node,
+            nickname: None,
+        },
+    )
+    .await
+    .expect("join");
+    let slow_id = match read_control_frame(&mut sr).await.expect("sender sees slow join") {
+        Some(ControlMsg::PeerJoined {
+            peer_id,
+            role: PeerRole::Node,
+            ..
+        }) => PeerId::new(peer_id),
+        other => panic!("expected PeerJoined(Node) on sender ctrl stream, got {other:?}"),
+    };
+    let _ = read_control_frame(&mut rr).await;
+
+    // Payload is 2.5 MiB (> 1 MiB stream_receive_window), forcing real QUIC backpressure through Hub.
+    let payload: Vec<u8> = (0..(2_560 * 1024usize))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let expected_hash = *crypto::hash_bytes(&payload).as_bytes();
+
+    let slow_conn = c_slow.clone();
+    let slow_reader = tokio::spawn(async move {
+        let (mut send, mut recv) = slow_conn.accept_bi().await.expect("accept slow bi");
+        let (_src, st) = read_relay_header(&mut recv).await.expect("hdr");
+        assert_eq!(st, StreamType::FileTransfer);
+
+        let mut hasher = crypto::StreamingHasher::new();
+        let mut received = 0usize;
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match recv.read(&mut buf).await.expect("slow read") {
+                Some(n) => {
+                    hasher.update(&buf[..n]);
+                    received += n;
+                    // Deliberately throttle reader to exert QUIC flow-control backpressure on Hub
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+                None => break,
+            }
+        }
+        let digest = hasher.finalize();
+        send.write_all(digest.as_bytes()).await.expect("ack hash");
+        send.finish().expect("finish ack");
+        received
+    });
+
+    let (mut tx, mut rx) = c_sender.open_bi().await.expect("open sender bi");
+    write_relay_header(&mut tx, slow_id, StreamType::FileTransfer)
+        .await
+        .expect("hdr");
+    tx.write_all(&payload).await.expect("fast write 2.5 MiB");
+    tx.finish().expect("finish sender");
+
+    let mut actual_hash = [0u8; 32];
+    rx.read_exact(&mut actual_hash).await.expect("read hash");
+    let received_len = slow_reader.await.expect("slow reader done");
+    assert_eq!(received_len, payload.len());
+    assert_eq!(actual_hash, expected_hash);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn argon2id_kdf_semaphore_shields_against_flood_without_blocking_active_peers() {
+    use crypto::PasswordHasherPort;
+
+    struct SlowMockHasher;
+    impl PasswordHasherPort for SlowMockHasher {
+        fn hash_password(&self, password: &str) -> Result<String, crypto::CryptoError> {
+            Ok(format!("$argon2id$v=19$m=8192,t=1,p=1$salt${password}"))
+        }
+        fn verify_password(
+            &self,
+            password: &str,
+            phc_hash: &str,
+        ) -> Result<bool, crypto::CryptoError> {
+            std::thread::sleep(Duration::from_millis(260));
+            Ok(phc_hash.ends_with(&format!("${password}")))
+        }
+    }
+
+    let hasher = Arc::new(SlowMockHasher);
+    let hub_cfg = HubConfig::from_layers(
+        None,
+        HubCliOverrides {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            bind_port: Some(0),
+            require_host_auth: Some(false),
+            require_hub_auth: Some(true),
+            hub_password: Some("ShieldPass#2026".to_string()),
+            max_concurrent_kdf: Some(1),
+            ..HubCliOverrides::default()
+        },
+        hasher.as_ref(),
+    )
+    .expect("build shielded config");
+
+    let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig {
+        capacity: 200.0,
+        refill_per_sec: 100.0,
+        max_auth_strikes: 20,
+        base_delay: Duration::from_millis(5),
+        ban_duration: Duration::from_secs(5),
+        max_tracked_ips: 1024,
+    }));
+    let hub = Arc::new(
+        HubService::new(SharedHubConfig::new(hub_cfg), hasher, limiter)
+            .with_kdf_acquire_timeout(Duration::from_millis(80)),
+    );
+
+    struct NoopSink;
+    impl crate::ports::PeerControlSink for NoopSink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+    let sink: Arc<dyn crate::ports::PeerControlSink> = Arc::new(NoopSink);
+
+    // 1. Authenticate one active peer first and create a channel so we can verify it stays unblocked.
+    let active_peer = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), Arc::clone(&sink))
+        .expect("reg active");
+    let (auth_reply, _) = hub
+        .handle_control_msg(
+            active_peer,
+            ControlMsg::AuthRequest {
+                token: None,
+                hub_password: Some("ShieldPass#2026".to_string()),
+            },
+        )
+        .await;
+    assert!(matches!(
+        auth_reply,
+        Some(ControlMsg::AuthResponse {
+            authenticated: true,
+            ..
+        })
+    ));
+    let (ch_reply, _) = hub
+        .handle_control_msg(
+            active_peer,
+            ControlMsg::CreateChannel {
+                password: None,
+                max_peers: 4,
+                chunk_size: 65_536,
+            },
+        )
+        .await;
+    assert!(matches!(ch_reply, Some(ControlMsg::ChannelCreated { .. })));
+
+    // 2. Flood 6 concurrent Argon2id auth requests while max_concurrent_kdf = 1 and timeout = 80ms.
+    let mut flood_tasks = Vec::new();
+    for i in 2..8u8 {
+        let p = hub
+            .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), Arc::clone(&sink))
+            .expect("reg attacker");
+        let h = Arc::clone(&hub);
+        flood_tasks.push(tokio::spawn(async move {
+            h.handle_control_msg(
+                p,
+                ControlMsg::AuthRequest {
+                    token: None,
+                    hub_password: Some("ShieldPass#2026".to_string()),
+                },
+            )
+            .await
+        }));
+    }
+
+    // 3. While the KDF queue is saturated, an active peer's non-KDF query returns immediately (< 50ms).
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t0 = std::time::Instant::now();
+    let snap = hub.status_snapshot(SocketAddr::from(([127, 0, 0, 1], 4433)));
+    assert_eq!(snap.max_concurrent_kdf, 1);
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "active hub operations must not stall during KDF flood"
+    );
+
+    let mut authed_count = 0usize;
+    let mut busy_count = 0usize;
+    for task in flood_tasks {
+        let (reply, _) = task.await.expect("flood task");
+        match reply {
+            Some(ControlMsg::AuthResponse {
+                authenticated: true,
+                ..
+            }) => authed_count += 1,
+            Some(ControlMsg::Error {
+                code: ErrorCode::ServerBusy,
+                ..
+            }) => busy_count += 1,
+            other => panic!("unexpected flood reply: {other:?}"),
+        }
+    }
+
+    assert_eq!(authed_count, 1, "exactly 1 permit should succeed within 80ms");
+    assert_eq!(
+        busy_count, 5,
+        "remaining 5 concurrent KDF requests must be cleanly rejected with ServerBusy"
+    );
+}
+
+#[tokio::test]
+async fn idle_eviction_and_server_capabilities_policy_advertisement() {
+    // Part A: Explicit idle_session_timeout_secs advertised in ServerCapabilities & enforced.
+    let cfg_timeout = HubConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bind_port: 0,
+        max_total_connections: 8,
+        max_peers_per_channel: 4,
+        require_host_auth: false,
+        host_master_token: None,
+        auto_generated_master_token: false,
+        require_hub_auth: false,
+        hub_password_hash: None,
+        local_open: true,
+        idle_session_timeout_secs: Some(1),
+        evict_idle_under_pressure: true,
+        ..HubConfig::default()
+    };
+    let (hub_a, server_a) = build_fast_test_hub_with_config(cfg_timeout);
+    let addr_a = server_a.active_addr();
+    let ep_a = build_test_client_endpoint(&server_a.cert_info().cert_der);
+
+    let conn_idle = ep_a
+        .connect(addr_a, "localhost")
+        .expect("connect idle")
+        .await
+        .expect("hs idle");
+    let mut cap_recv = conn_idle.accept_uni().await.expect("caps uni");
+    let caps = read_control_frame(&mut cap_recv)
+        .await
+        .expect("read caps");
+    assert_eq!(
+        caps,
+        Some(ControlMsg::ServerCapabilities {
+            protocol_version: PROTOCOL_VERSION,
+            nickname_policy: NicknamePolicy::Blind,
+            idle_session_timeout_secs: Some(1),
+            evict_idle_under_pressure: true,
+        })
+    );
+    let (_cs_idle, _cr_idle) = conn_idle.open_bi().await.expect("open ctrl");
+
+    // Wait > 1.2s so hard idle_session_timeout_secs=1 evicts the silent connection automatically.
+    let closed_reason = tokio::time::timeout(Duration::from_secs(4), conn_idle.closed())
+        .await
+        .expect("idle peer must be evicted by sweeper");
+    assert!(
+        closed_reason.to_string().contains("IdleEvicted"),
+        "QUIC close reason must clearly advertise IdleEvicted, got: {closed_reason}"
+    );
+    let snap_a = hub_a.status_snapshot(addr_a);
+    assert!(snap_a.evicted_idle_connections >= 1);
+    assert_eq!(snap_a.idle_session_timeout_secs, Some(1));
+    assert!(snap_a.evict_idle_under_pressure);
+    server_a.shutdown();
+
+    // Part B: Critical pressure eviction (`max_total_connections = 2`, 2/2 = 100% -> Red)
+    // evicts ONLY the oldest idle peer while keeping the active peer alive!
+    let cfg_pressure = HubConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        bind_port: 0,
+        max_total_connections: 2,
+        max_peers_per_channel: 4,
+        require_host_auth: false,
+        host_master_token: None,
+        auto_generated_master_token: false,
+        require_hub_auth: false,
+        hub_password_hash: None,
+        local_open: true,
+        idle_session_timeout_secs: None,
+        evict_idle_under_pressure: true,
+        ..HubConfig::default()
+    };
+    let shared_cfg = SharedHubConfig::new(cfg_pressure);
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+    let limiter = Arc::new(TokenBucketRateLimiter::with_defaults());
+    let hub_b = Arc::new(
+        HubService::new(shared_cfg, hasher, limiter)
+            .with_pressure_evict_min_idle(Duration::from_millis(120)),
+    );
+    let server_b = QuicHubServer::bind(
+        Arc::clone(&hub_b),
+        vec!["localhost".to_string(), "127.0.0.1".to_string()],
+    )
+    .expect("bind hub_b");
+    let addr_b = server_b.active_addr();
+    let ep_b = build_test_client_endpoint(&server_b.cert_info().cert_der);
+
+    let conn_old = ep_b
+        .connect(addr_b, "localhost")
+        .expect("connect old")
+        .await
+        .expect("hs old");
+    let (mut old_s, mut old_r, _) = open_control_and_read_caps(&conn_old).await;
+    write_control_frame(
+        &mut old_s,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create");
+    let old_peer_id = match read_control_frame(&mut old_r).await.expect("created") {
+        Some(ControlMsg::ChannelCreated { peer_id, .. }) => PeerId::new(peer_id),
+        other => panic!("expected ChannelCreated, got {other:?}"),
+    };
+
+    // Wait 180ms so Peer 1 becomes older than pressure_evict_min_idle (120ms)
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Connect Peer 2 (active right now) -> hits 2/2 = 100% capacity -> critical Red pressure!
+    let conn_active = ep_b
+        .connect(addr_b, "localhost")
+        .expect("connect active")
+        .await
+        .expect("hs active");
+    let (_act_s, _act_r, _) = open_control_and_read_caps(&conn_active).await;
+
+    // Sweep explicitly (or background sweeper): must evict old_peer_id while preserving conn_active.
+    let evicted = hub_b.sweep_idle_peers(server_b.as_ref());
+    if evicted.is_empty() {
+        // Background 1s sweeper may have already evicted old_peer_id during connect
+        let reason = tokio::time::timeout(Duration::from_secs(2), conn_old.closed())
+            .await
+            .expect("oldest idle peer closed");
+        assert!(reason.to_string().contains("IdleEvicted"));
+    } else {
+        assert_eq!(evicted, vec![old_peer_id]);
+        let reason = tokio::time::timeout(Duration::from_secs(2), conn_old.closed())
+            .await
+            .expect("oldest idle peer closed");
+        assert!(reason.to_string().contains("IdleEvicted"));
+    }
+
+    assert!(
+        conn_active.close_reason().is_none(),
+        "active peer must NOT be evicted under pressure"
+    );
+    let snap_b = hub_b.status_snapshot(addr_b);
+    assert_eq!(snap_b.active_connections, 1);
+    assert_eq!(snap_b.evicted_idle_connections, 1);
+
+    let (status_txt, _) =
+        execute_console_command(ConsoleCommand::Status, &hub_b, server_b.as_ref()).await;
+    assert!(status_txt.contains("Pressure    :"));
+    assert!(status_txt.contains("evicted_idle=1"));
+    assert!(status_txt.contains("evict_under_pressure=true"));
+
+    server_b.shutdown();
 }
