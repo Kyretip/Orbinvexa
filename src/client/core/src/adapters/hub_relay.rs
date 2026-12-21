@@ -1,6 +1,8 @@
 //! `quinn` QUIC implementation of [`TransportPort`] connecting to `orbinvexa-hub`.
 
 use proto::{ControlMsg, PeerId, StreamType};
+use rustls::pki_types::CertificateDer;
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -17,12 +19,15 @@ use crate::ports::{BoxFuture, IncomingRelayStream, RelayStream, TransportPort};
 pub struct HubRelayTransport {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    pending_capabilities: Mutex<Option<ControlMsg>>,
     ctrl_send: Mutex<quinn::SendStream>,
     ctrl_recv: Mutex<quinn::RecvStream>,
+    peer_cert_sha256: Option<String>,
 }
 
 impl HubRelayTransport {
-    /// Connects to `orbinvexa-hub`, verifies TLS pin, and opens Stream 0 for Control messages.
+    /// Connects to `orbinvexa-hub`, verifies TLS pin, receives mandatory `ServerCapabilities`
+    /// BEFORE transmitting any client data, and prepares Stream 0 for Control messages.
     pub async fn connect(config: &HubEndpointConfig) -> Result<Arc<Self>, ClientError> {
         let client_cfg = build_quic_client_config(config.tls_pin.clone())?;
 
@@ -43,7 +48,20 @@ impl HubRelayTransport {
             .await
             .map_err(|err| ClientError::Transport(format!("QUIC handshake failed: {err}")))?;
 
-        // Stream 0: dedicated Hub Control Stream.
+        let peer_cert_sha256 = extract_peer_cert_sha256(&connection);
+
+        // Mandatory transparency step: read the Hub's proactive ServerCapabilities uni stream
+        // BEFORE opening Stream 0 or transmitting any auth/channel/nickname metadata.
+        let mut cap_recv = connection.accept_uni().await.map_err(|err| {
+            ClientError::Transport(format!(
+                "hub did not send initial ServerCapabilities stream: {err}"
+            ))
+        })?;
+        let capabilities = read_control_frame(&mut cap_recv).await?.ok_or_else(|| {
+            ClientError::Transport("hub closed ServerCapabilities stream prematurely".to_string())
+        })?;
+
+        // Stream 0: dedicated Hub Control Stream (lazy in QUIC until first write).
         let (ctrl_send, ctrl_recv) = connection
             .open_bi()
             .await
@@ -52,8 +70,10 @@ impl HubRelayTransport {
         Ok(Arc::new(Self {
             endpoint,
             connection,
+            pending_capabilities: Mutex::new(Some(capabilities)),
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ctrl_recv),
+            peer_cert_sha256,
         }))
     }
 }
@@ -68,6 +88,12 @@ impl TransportPort for HubRelayTransport {
 
     fn recv_control(&self) -> BoxFuture<'_, Result<Option<ControlMsg>, ClientError>> {
         Box::pin(async move {
+            {
+                let mut pending = self.pending_capabilities.lock().await;
+                if let Some(caps) = pending.take() {
+                    return Ok(Some(caps));
+                }
+            }
             let mut guard = self.ctrl_recv.lock().await;
             read_control_frame(&mut *guard).await
         })
@@ -104,8 +130,25 @@ impl TransportPort for HubRelayTransport {
         })
     }
 
+    fn peer_cert_sha256_hex(&self) -> Option<String> {
+        self.peer_cert_sha256.clone()
+    }
+
     fn close(&self) {
         self.connection.close(0u32.into(), b"client closed");
         self.endpoint.close(0u32.into(), b"client closed");
     }
+}
+
+fn extract_peer_cert_sha256(connection: &quinn::Connection) -> Option<String> {
+    let identity = connection.peer_identity()?;
+    let certs = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    let leaf = certs.first()?;
+    let digest = Sha256::digest(leaf.as_ref());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
 }

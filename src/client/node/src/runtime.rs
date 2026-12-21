@@ -1,24 +1,26 @@
 //! Runtime loop connecting `orbinvexa-node` to `orbinvexa-hub` and dispatching E2E Host requests.
 
-use proto::{ControlMsg, E2eMsg, ErrorCode, PeerRole, StreamType};
-use std::sync::Arc;
-use tokio::sync::watch;
-use tracing::{debug, info, warn};
 use orbinvexa_client_core::{
     ClientError, E2eStreamSession, HubEndpointConfig, IncomingRelayStream, OrbinvexaClient,
     handle_incoming_transfer,
 };
+use proto::{ControlMsg, E2eMsg, ErrorCode, PeerRole, StreamType};
+use std::sync::Arc;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::exec::execute_command;
 use crate::fs_ops::{handle_fs_list, handle_fs_read, handle_fs_write};
 
-/// Startup configuration for a `orbinvexa-node` execution agent.
+/// Startup configuration for an `orbinvexa-node` execution agent.
 pub struct NodeConfig {
     pub endpoint: HubEndpointConfig,
     pub channel_id: String,
     pub channel_password: Option<Zeroizing<String>>,
     pub chunk_size: usize,
+    /// Optional node nickname exchanged strictly inside Double Ratchet E2E under `blind` policy.
+    pub node_name: Option<String>,
 }
 
 /// Connects to `orbinvexa-hub`, joins `channel_id` as `PeerRole::Node`, and serves encrypted
@@ -27,7 +29,13 @@ pub async fn run_node(
     config: NodeConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
-    let mut client = OrbinvexaClient::connect_hub(config.endpoint).await?;
+    let endpoint = if config.endpoint.nickname.is_none() {
+        config.endpoint.with_nickname(config.node_name.clone())
+    } else {
+        config.endpoint
+    };
+
+    let mut client = OrbinvexaClient::connect_hub(endpoint).await?;
     let password = config
         .channel_password
         .as_ref()
@@ -40,11 +48,13 @@ pub async fn run_node(
     info!(
         channel = %handle.channel_id,
         peer_id = %handle.self_peer_id,
+        policy = %client.nickname_policy(),
         "orbinvexa-node joined channel and awaiting encrypted E2E streams"
     );
 
     let transport = Arc::clone(client.transport());
     let chunk_size = config.chunk_size.max(1024);
+    let node_name = Arc::new(config.node_name.filter(|s| !s.trim().is_empty()));
 
     // Spawn control-plane observer for peer presence events (PeerJoined / PeerDisconnected).
     let ctrl_transport = Arc::clone(&transport);
@@ -85,8 +95,11 @@ pub async fn run_node(
             incoming_res = transport.accept_relay_stream() => {
                 match incoming_res {
                     Ok(Some(incoming)) => {
+                        let name_ref = Arc::clone(&node_name);
                         tokio::spawn(async move {
-                            if let Err(err) = handle_incoming_stream(incoming, chunk_size).await {
+                            if let Err(err) =
+                                handle_incoming_stream(incoming, chunk_size, name_ref).await
+                            {
                                 debug!("E2E stream ended with error: {err}");
                             }
                         });
@@ -112,6 +125,7 @@ pub async fn run_node(
 async fn handle_incoming_stream(
     incoming: IncomingRelayStream,
     chunk_size: usize,
+    node_name: Arc<Option<String>>,
 ) -> Result<(), ClientError> {
     let mut session = E2eStreamSession::accept_responder(
         incoming.source_peer_id,
@@ -123,7 +137,7 @@ async fn handle_incoming_stream(
     match incoming.stream_type {
         StreamType::Command => {
             while let Some(msg) = session.recv_msg().await? {
-                let response = dispatch_command_msg(msg).await;
+                let response = dispatch_command_msg(msg, node_name.as_deref()).await;
                 session.send_msg(&response).await?;
             }
         }
@@ -145,8 +159,11 @@ async fn handle_incoming_stream(
     Ok(())
 }
 
-async fn dispatch_command_msg(msg: E2eMsg) -> E2eMsg {
+async fn dispatch_command_msg(msg: E2eMsg, node_name: Option<&str>) -> E2eMsg {
     match msg {
+        E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
+            nickname: node_name.unwrap_or_default().to_string(),
+        },
         E2eMsg::ExecRequest { id, shell, command } => execute_command(id, shell, command).await,
         E2eMsg::FsListRequest { id, path } => {
             tokio::task::spawn_blocking(move || handle_fs_list(id, &path))

@@ -1,13 +1,21 @@
 //! Domain types and value objects for `orbinvexa-client-core`.
 
-use proto::{PeerId, PeerRole};
+use proto::{NicknamePolicy, PeerId, PeerRole};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use zeroize::Zeroizing;
 
 /// Default E2E file transfer chunk size (256 KiB).
 pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Hub capabilities advertised upon initial Control Stream handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCapabilitiesInfo {
+    pub protocol_version: u16,
+    pub nickname_policy: NicknamePolicy,
+}
 
 /// TLS certificate verification policy when connecting to `orbinvexa-hub`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +36,10 @@ pub struct HubEndpointConfig {
     pub tls_pin: TlsPinMode,
     pub auth_token: Option<Zeroizing<String>>,
     pub hub_password: Option<Zeroizing<String>>,
+    /// When true, immediately abort with `ErrorCode::PolicyViolation` if Hub advertises `hub_visible`.
+    pub strict_blind: bool,
+    /// Optional local peer nickname (sent to Hub ONLY under `hub_visible`; otherwise E2E-only).
+    pub nickname: Option<String>,
 }
 
 impl HubEndpointConfig {
@@ -44,12 +56,26 @@ impl HubEndpointConfig {
             tls_pin,
             auth_token: auth_token.map(Zeroizing::new),
             hub_password: None,
+            strict_blind: false,
+            nickname: None,
         }
     }
 
     /// Attaches an optional initial Hub access password (`--hub-password`).
     pub fn with_hub_password(mut self, hub_password: Option<String>) -> Self {
         self.hub_password = hub_password.map(Zeroizing::new);
+        self
+    }
+
+    /// Enables or disables `--strict-blind` enforcement against `hub_visible` Hubs.
+    pub fn with_strict_blind(mut self, strict_blind: bool) -> Self {
+        self.strict_blind = strict_blind;
+        self
+    }
+
+    /// Attaches an optional local peer nickname (`--name`).
+    pub fn with_nickname(mut self, nickname: Option<String>) -> Self {
+        self.nickname = nickname.filter(|s| !s.trim().is_empty());
         self
     }
 }
@@ -62,6 +88,8 @@ impl fmt::Debug for HubEndpointConfig {
             .field("tls_pin", &self.tls_pin)
             .field("has_auth_token", &self.auth_token.is_some())
             .field("has_hub_password", &self.hub_password.is_some())
+            .field("strict_blind", &self.strict_blind)
+            .field("has_nickname", &self.nickname.is_some())
             .finish()
     }
 }
@@ -74,6 +102,8 @@ pub struct ChannelHandle {
     pub max_peers: u16,
     pub chunk_size: u32,
     pub known_peers: Vec<(PeerId, PeerRole)>,
+    /// Peer nicknames known either from Hub (`hub_visible`) or decrypted E2E (`blind`).
+    pub peer_nicknames: HashMap<PeerId, String>,
 }
 
 /// Result of a remote E2E command execution (`exec`).
