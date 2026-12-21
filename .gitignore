@@ -43,7 +43,9 @@ test/**/artifacts/
 .env.*
 !.env.example
 
-# Local secrets & persistent TLS keys/certs
+# Local secrets, daemon runtime state & persistent TLS keys/certs
+daemon.json
+*.daemon.json
 *.pem
 *.key
 *.der
