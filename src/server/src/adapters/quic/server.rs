@@ -226,6 +226,30 @@ impl QuicHubServer {
     async fn handle_incoming(self: Arc<Self>, incoming: quinn::Incoming) {
         let remote_ip = incoming.remote_address().ip();
 
+        // Stateless QUIC Retry shield (ORBX-04):
+        // Under Yellow/Red load OR when the rate-limiter IP table is under capacity pressure,
+        // require source-IP validation BEFORE allocating rate-limiter buckets or TLS state.
+        let require_retry = (self.hub.pressure().should_require_retry()
+            || self.hub.rate_limiter().is_under_capacity_pressure())
+            && !incoming.remote_address_validated();
+        if require_retry {
+            // Read-only ban check: silently drop already-banned IPs without creating new buckets.
+            if self.hub.rate_limiter().is_ip_banned(remote_ip) {
+                debug!(%remote_ip, "silently dropping banned peer before retry");
+                incoming.ignore();
+                return;
+            }
+            debug!(
+                %remote_ip,
+                pressure = %self.hub.pressure().level(),
+                "issuing stateless QUIC Retry for unvalidated peer under load/table pressure"
+            );
+            if let Err(err) = incoming.retry() {
+                debug!(%remote_ip, "stateless QUIC Retry failed: {err}");
+            }
+            return;
+        }
+
         match self.hub.rate_limiter().check_connection(remote_ip) {
             RateLimitDecision::Allow => {}
             RateLimitDecision::Delay(delay) => {
@@ -237,20 +261,6 @@ impl QuicHubServer {
                 incoming.ignore();
                 return;
             }
-        }
-
-        // Stateless QUIC Retry shield: zero extra RTT when Green; under Yellow/Red load, force
-        // source-IP address validation before allocating TLS/handshake memory.
-        if self.hub.pressure().should_require_retry() && !incoming.remote_address_validated() {
-            debug!(
-                %remote_ip,
-                pressure = %self.hub.pressure().level(),
-                "issuing stateless QUIC Retry for unvalidated peer under load"
-            );
-            if let Err(err) = incoming.retry() {
-                debug!(%remote_ip, "stateless QUIC Retry failed: {err}");
-            }
-            return;
         }
 
         let connecting = match incoming.accept() {

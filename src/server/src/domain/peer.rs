@@ -2,12 +2,15 @@
 
 use proto::{ChannelId, PeerId, PeerRole};
 use std::net::IpAddr;
+use std::time::Instant;
 
 /// Represents an active client connection managed by `orbinvexa-hub`.
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub id: PeerId,
     pub remote_ip: IpAddr,
+    /// Monotonic timestamp recorded when the peer first registered on the Hub.
+    pub connected_at: Instant,
     /// Passed initial Hub access password check (or `require_hub_auth == false`).
     pub hub_authenticated: bool,
     /// Passed Host master token check (or `require_host_auth == false`).
@@ -30,6 +33,7 @@ impl Peer {
         Self {
             id,
             remote_ip,
+            connected_at: Instant::now(),
             hub_authenticated,
             host_authenticated,
             channel_id: None,
