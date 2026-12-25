@@ -2040,7 +2040,7 @@ async fn close_channel_owner_token_auth_and_immediate_termination() {
     let _ = read_control_frame(&mut n_recv).await.expect("peer2");
     let _ = read_control_frame(&mut m_recv).await.expect("master notified");
 
-    // 1. Unauthorized Node tries CloseChannel with fake owner_token -> PermissionDenied!
+    // 1. Unauthorized Node tries CloseChannel with fake owner_token -> uniform AuthFailed (ORBX-06)!
     let mut wrong_token = owner_token;
     wrong_token[0] ^= 0xFF;
     write_control_frame(
@@ -2054,10 +2054,12 @@ async fn close_channel_owner_token_auth_and_immediate_termination() {
     .expect("node close attempt");
     match read_control_frame(&mut n_recv).await.expect("read denied") {
         Some(ControlMsg::Error {
-            code: ErrorCode::PermissionDenied,
-            ..
-        }) => {}
-        other => panic!("expected PermissionDenied for unauthorized CloseChannel, got {other:?}"),
+            code: ErrorCode::AuthFailed,
+            msg,
+        }) => {
+            assert_eq!(msg, crate::application::hub_service::INVALID_CREDENTIALS_MSG);
+        }
+        other => panic!("expected anti-oracle AuthFailed for unauthorized CloseChannel, got {other:?}"),
     }
     assert_eq!(hub.status_snapshot(addr).channels.len(), 1);
 
@@ -2418,4 +2420,687 @@ async fn channel_ttl_hub_cap_enforcement_expiry_and_require_channel_password() {
     assert!(hub_live.status_snapshot(addr).channels.is_empty());
 
     server.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// FAZ 13A — Hub Security Hardening (`ORBX-03`, `ORBX-04`, `ORBX-05`, `ORBX-06`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn orbx03_double_join_rejected_no_ghost_peers_and_kdf_disconnect_rollback() {
+    use crypto::PasswordHasherPort;
+
+    struct SlowKdfHasher;
+    impl PasswordHasherPort for SlowKdfHasher {
+        fn hash_password(&self, password: &str) -> Result<String, crypto::CryptoError> {
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(format!("$argon2id$v=19$m=8192,t=1,p=1$salt${password}"))
+        }
+        fn verify_password(
+            &self,
+            password: &str,
+            phc_hash: &str,
+        ) -> Result<bool, crypto::CryptoError> {
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(phc_hash.ends_with(&format!("${password}")))
+        }
+    }
+
+    struct NoopSink;
+    impl crate::ports::PeerControlSink for NoopSink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+
+    let hasher = Arc::new(SlowKdfHasher);
+    let mut ov = HubCliOverrides::default();
+    ov.local_open = true;
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::with_defaults());
+    let hub = Arc::new(HubService::new(SharedHubConfig::new(cfg), hasher, limiter));
+    let sink: Arc<dyn crate::ports::PeerControlSink> = Arc::new(NoopSink);
+    let dummy_addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+
+    // Create Channel A and Channel B via two separate Hosts.
+    let host_a = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1)), Arc::clone(&sink))
+        .expect("reg host_a");
+    let host_b = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2)), Arc::clone(&sink))
+        .expect("reg host_b");
+
+    let ch_a = match hub
+        .handle_control_msg(
+            host_a,
+            ControlMsg::CreateChannel {
+                password: None,
+                max_peers: 4,
+                chunk_size: 65_536,
+            },
+        )
+        .await
+        .0
+    {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("expected ch_a created, got {other:?}"),
+    };
+
+    let ch_b = match hub
+        .handle_control_msg(
+            host_b,
+            ControlMsg::CreateChannel {
+                password: Some("ChannelBPass#2026".to_string()),
+                max_peers: 4,
+                chunk_size: 65_536,
+            },
+        )
+        .await
+        .0
+    {
+        Some(ControlMsg::ChannelCreated { channel_id, .. }) => channel_id,
+        other => panic!("expected ch_b created, got {other:?}"),
+    };
+
+    // Node joins Channel A cleanly.
+    let node = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 3)), Arc::clone(&sink))
+        .expect("reg node");
+    let (join_a_reply, _) = hub
+        .handle_control_msg(
+            node,
+            ControlMsg::JoinChannel {
+                channel_id: ch_a.clone(),
+                password: None,
+                role: PeerRole::Node,
+                nickname: None,
+            },
+        )
+        .await;
+    assert!(matches!(join_a_reply, Some(ControlMsg::PeerJoined { .. })));
+
+    // 1. Double JoinChannel: Node already in Channel A tries to join Channel B -> InvalidMessage!
+    let (join_b_reply, _) = hub
+        .handle_control_msg(
+            node,
+            ControlMsg::JoinChannel {
+                channel_id: ch_b.clone(),
+                password: Some("ChannelBPass#2026".to_string()),
+                role: PeerRole::Node,
+                nickname: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        join_b_reply,
+        Some(ControlMsg::Error {
+            code: ErrorCode::InvalidMessage,
+            ..
+        })
+    ));
+
+    // Verify Channel B still has ONLY host_b (no cross-channel leak) and Channel A has host_a + node.
+    let snap = hub.status_snapshot(dummy_addr);
+    let sum_a = snap
+        .channels
+        .iter()
+        .find(|c| c.channel_id == ch_a)
+        .expect("ch_a present");
+    let sum_b = snap
+        .channels
+        .iter()
+        .find(|c| c.channel_id == ch_b)
+        .expect("ch_b present");
+    assert_eq!(sum_a.peer_count, 2);
+    assert_eq!(sum_b.peer_count, 1);
+
+    // 2. When host_a and node disconnect, Channel A must be deleted cleanly under 0-peer rule (zero ghosts).
+    hub.on_peer_disconnected(node, "bye");
+    hub.on_peer_disconnected(host_a, "bye");
+    let snap_after = hub.status_snapshot(dummy_addr);
+    assert!(
+        snap_after.channels.iter().all(|c| c.channel_id != ch_a),
+        "Channel A must be wiped immediately with zero ghost peers"
+    );
+
+    // 3. TOCTOU race during Argon2id KDF: peer disconnects mid-CreateChannel -> zero orphan channel!
+    let racing_creator = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 4)), Arc::clone(&sink))
+        .expect("reg racing_creator");
+    let hub_c = Arc::clone(&hub);
+    let create_task = tokio::spawn(async move {
+        hub_c
+            .handle_control_msg(
+                racing_creator,
+                ControlMsg::CreateChannel {
+                    password: Some("RaceCreatePass#2026".to_string()),
+                    max_peers: 4,
+                    chunk_size: 65_536,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    hub.on_peer_disconnected(racing_creator, "dropped mid-kdf");
+    let (create_race_reply, _) = create_task.await.expect("create_task");
+    assert!(matches!(
+        create_race_reply,
+        Some(ControlMsg::Error {
+            code: ErrorCode::PeerNotFound,
+            ..
+        })
+    ));
+    assert_eq!(
+        hub.status_snapshot(dummy_addr).channels.len(),
+        1,
+        "only ch_b should remain; disconnected creator must NOT leak an orphan channel"
+    );
+
+    // 4. TOCTOU race during Argon2id KDF: peer disconnects mid-JoinChannel -> zero ghost peer in ch_b!
+    let racing_joiner = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 5)), Arc::clone(&sink))
+        .expect("reg racing_joiner");
+    let hub_j = Arc::clone(&hub);
+    let ch_b_clone = ch_b.clone();
+    let join_task = tokio::spawn(async move {
+        hub_j
+            .handle_control_msg(
+                racing_joiner,
+                ControlMsg::JoinChannel {
+                    channel_id: ch_b_clone,
+                    password: Some("ChannelBPass#2026".to_string()),
+                    role: PeerRole::Node,
+                    nickname: None,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    hub.on_peer_disconnected(racing_joiner, "dropped mid-join-kdf");
+    let (join_race_reply, _) = join_task.await.expect("join_task");
+    assert!(matches!(
+        join_race_reply,
+        Some(ControlMsg::Error {
+            code: ErrorCode::PeerNotFound,
+            ..
+        })
+    ));
+    let sum_b_after = hub
+        .status_snapshot(dummy_addr)
+        .channels
+        .into_iter()
+        .find(|c| c.channel_id == ch_b)
+        .expect("ch_b present");
+    assert_eq!(
+        sum_b_after.peer_count, 1,
+        "disconnected joiner must NOT leave a ghost peer in ch_b"
+    );
+}
+
+#[tokio::test]
+async fn orbx03_global_max_channels_limit_enforced() {
+    struct NoopSink;
+    impl crate::ports::PeerControlSink for NoopSink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+
+    // Verify default is 1024 and invalid 0 is rejected.
+    let default_cfg = HubConfig::default();
+    assert_eq!(default_cfg.max_channels, 1024);
+    assert_eq!(default_cfg.pre_auth_timeout_secs, 10);
+
+    let mut invalid_ov = HubCliOverrides::default();
+    invalid_ov.local_open = true;
+    invalid_ov.max_channels = Some(0);
+    assert!(HubConfig::from_layers(None, invalid_ov, hasher.as_ref()).is_err());
+
+    // Configure Hub with global `max_channels = 2`.
+    let mut ov = HubCliOverrides::default();
+    ov.local_open = true;
+    ov.max_channels = Some(2);
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    assert_eq!(cfg.max_channels, 2);
+
+    let limiter = Arc::new(TokenBucketRateLimiter::with_defaults());
+    let hub = Arc::new(HubService::new(SharedHubConfig::new(cfg), hasher, limiter));
+    let sink: Arc<dyn crate::ports::PeerControlSink> = Arc::new(NoopSink);
+    let dummy_addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+
+    for i in 1..=2u8 {
+        let p = hub
+            .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 4, i)), Arc::clone(&sink))
+            .expect("reg");
+        let (reply, _) = hub
+            .handle_control_msg(
+                p,
+                ControlMsg::CreateChannel {
+                    password: None,
+                    max_peers: 2,
+                    chunk_size: 65_536,
+                },
+            )
+            .await;
+        assert!(matches!(reply, Some(ControlMsg::ChannelCreated { .. })));
+    }
+    assert_eq!(hub.status_snapshot(dummy_addr).channels.len(), 2);
+
+    // 3rd channel creation MUST be rejected with ErrorCode::RateLimited.
+    let p3 = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 4, 3)), Arc::clone(&sink))
+        .expect("reg p3");
+    let (over_cap_reply, _) = hub
+        .handle_control_msg(
+            p3,
+            ControlMsg::CreateChannel {
+                password: None,
+                max_peers: 2,
+                chunk_size: 65_536,
+            },
+        )
+        .await;
+    assert!(matches!(
+        over_cap_reply,
+        Some(ControlMsg::Error {
+            code: ErrorCode::RateLimited,
+            ..
+        })
+    ));
+    assert_eq!(hub.status_snapshot(dummy_addr).channels.len(), 2);
+}
+
+#[test]
+fn orbx04_rate_limiter_ipv6_slash64_normalization_and_hard_max_tracked_ips_cap() {
+    use std::net::Ipv6Addr;
+
+    // 1. Different IPv6 addresses inside the SAME /64 subnet must share a single bucket!
+    let limiter = TokenBucketRateLimiter::new(RateLimiterConfig {
+        capacity: 4.0,
+        refill_per_sec: 0.01,
+        max_auth_strikes: 3,
+        base_delay: Duration::from_millis(20),
+        ban_duration: Duration::from_secs(10),
+        max_tracked_ips: 16,
+    });
+
+    let v6_a = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0x1234, 0, 0, 0, 1));
+    let v6_b = IpAddr::V6(Ipv6Addr::new(
+        0x2001, 0x0db8, 0xabcd, 0x1234, 0xdead, 0xbeef, 0xcafe, 0x9999,
+    ));
+    let v6_other_subnet = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0x5678, 0, 0, 0, 1));
+
+    // Cost per check_connection is 2.0, capacity is 4.0 -> 2 calls from different hosts in same /64
+    // exhaust the shared bucket, and the 3rd host in that /64 gets throttled!
+    assert_eq!(limiter.check_connection(v6_a), RateLimitDecision::Allow);
+    assert_eq!(limiter.check_connection(v6_b), RateLimitDecision::Allow);
+    assert_eq!(
+        limiter.tracked_ip_count(),
+        1,
+        "distinct IPv6 hosts in the same /64 MUST collapse into 1 bucket"
+    );
+    assert!(matches!(
+        limiter.check_connection(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0x1234, 1, 2, 3, 4
+        ))),
+        RateLimitDecision::Delay(_)
+    ));
+
+    // A different /64 subnet gets its own independent bucket.
+    assert_eq!(
+        limiter.check_connection(v6_other_subnet),
+        RateLimitDecision::Allow
+    );
+    assert_eq!(limiter.tracked_ip_count(), 2);
+
+    // 2. Hard `max_tracked_ips` ceiling under heavy unique-IP flood (even inside prune cooldown):
+    //    `tracked_ip_count()` MUST NEVER exceed `max_tracked_ips` (16), and capacity pressure
+    //    flag must engage so QUIC server forces stateless Retry.
+    for i in 0..250u32 {
+        let flood_ip = IpAddr::V4(Ipv4Addr::new(
+            198,
+            51,
+            ((i / 250) % 255) as u8,
+            (i % 250 + 1) as u8,
+        ));
+        let _ = limiter.check_connection(flood_ip);
+        assert!(
+            limiter.tracked_ip_count() <= 16,
+            "tracked_ip_count ({}) must never exceed max_tracked_ips (16)",
+            limiter.tracked_ip_count()
+        );
+    }
+    assert!(
+        limiter.is_under_capacity_pressure(),
+        "saturated table must signal capacity pressure for stateless QUIC Retry"
+    );
+}
+
+#[tokio::test]
+async fn orbx05_pre_auth_slot_squatting_evicted_despite_invalid_message_spam() {
+    use crate::domain::PressureLevel;
+
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+    let mut ov = HubCliOverrides::default();
+    ov.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    ov.bind_port = Some(0);
+    ov.local_open = true;
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(RateLimiterConfig {
+        capacity: 500.0,
+        refill_per_sec: 100.0,
+        max_auth_strikes: 100,
+        base_delay: Duration::from_millis(5),
+        ban_duration: Duration::from_secs(5),
+        max_tracked_ips: 1024,
+    }));
+    let hub = Arc::new(
+        HubService::new(SharedHubConfig::new(cfg), hasher, limiter)
+            .with_pre_auth_timeout_override(Duration::from_millis(250))
+            .with_pressure_evict_min_idle(Duration::from_millis(80)),
+    );
+    let server =
+        QuicHubServer::bind(Arc::clone(&hub), vec!["localhost".to_string()]).expect("bind");
+    let addr = server.active_addr();
+    let ep = build_test_client_endpoint(&server.cert_info().cert_der);
+
+    // 1. Legitimate peer connects and creates a channel -> stays alive well past pre_auth_timeout!
+    let conn_legit = ep
+        .connect(addr, "localhost")
+        .expect("legit")
+        .await
+        .expect("hs legit");
+    let (mut legit_s, mut legit_r, _) = open_control_and_read_caps(&conn_legit).await;
+    write_control_frame(
+        &mut legit_s,
+        &ControlMsg::CreateChannel {
+            password: None,
+            max_peers: 4,
+            chunk_size: 65_536,
+        },
+    )
+    .await
+    .expect("create legit");
+    assert!(matches!(
+        read_control_frame(&mut legit_r).await.expect("r legit"),
+        Some(ControlMsg::ChannelCreated { .. })
+    ));
+
+    // 2. Squatter connects without joining any channel and periodically sends invalid messages
+    //    trying to refresh activity and squat a slot indefinitely.
+    let conn_squatter = ep
+        .connect(addr, "localhost")
+        .expect("squatter")
+        .await
+        .expect("hs squatter");
+    let (mut sq_s, mut sq_r, _) = open_control_and_read_caps(&conn_squatter).await;
+
+    let spam_task = tokio::spawn(async move {
+        for _ in 0..8 {
+            let _ = write_control_frame(
+                &mut sq_s,
+                &ControlMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    msg: "keepalive-spam".to_string(),
+                },
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), read_control_frame(&mut sq_r))
+                .await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    });
+
+    // Even under Green pressure, background sweeper MUST evict the squatter after pre_auth_timeout!
+    let closed_reason = tokio::time::timeout(Duration::from_secs(3), conn_squatter.closed())
+        .await
+        .expect("squatter MUST be evicted automatically at pre_auth_timeout");
+    spam_task.abort();
+    assert!(
+        closed_reason.to_string().contains("IdleEvicted"),
+        "expected IdleEvicted close reason, got: {closed_reason}"
+    );
+    assert!(
+        conn_legit.close_reason().is_none(),
+        "channel-attached peer must NOT be evicted by pre_auth_timeout"
+    );
+
+    // 3. Under Yellow pressure, an unattached peer (idle >= min_idle) is evicted with first
+    //    priority while the older channel-attached peer remains untouched.
+    let conn_unattached = ep
+        .connect(addr, "localhost")
+        .expect("unattached")
+        .await
+        .expect("hs unattached");
+    let (_u_s, _u_r, _) = open_control_and_read_caps(&conn_unattached).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    hub.pressure().set_forced_min_level(PressureLevel::Yellow);
+    let evicted = hub.sweep_idle_peers(server.as_ref());
+    hub.pressure().set_forced_min_level(PressureLevel::Green);
+    assert_eq!(evicted.len(), 1);
+    let u_closed = tokio::time::timeout(Duration::from_secs(2), conn_unattached.closed())
+        .await
+        .expect("unattached peer evicted under Yellow pressure");
+    assert!(u_closed.to_string().contains("IdleEvicted"));
+    assert!(
+        conn_legit.close_reason().is_none(),
+        "attached peer must survive Yellow pressure eviction of unattached peers"
+    );
+
+    conn_legit.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn orbx06_close_channel_and_reclaim_auth_lock_and_anti_oracle() {
+    use crate::application::hub_service::INVALID_CREDENTIALS_MSG;
+
+    struct NoopSink;
+    impl crate::ports::PeerControlSink for NoopSink {
+        fn send_control(&self, _msg: ControlMsg) {}
+    }
+
+    let hasher = Arc::new(Argon2idHasher::with_params(Argon2idParams {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    }));
+
+    let mut ov = HubCliOverrides::default();
+    ov.require_hub_auth = Some(true);
+    ov.hub_password = Some("HubGateSecret#2026".to_string());
+    ov.require_host_auth = Some(true);
+    ov.host_master_token = Some("HostMasterToken#2026".to_string());
+    ov.rate_limit_capacity = Some(500.0);
+    ov.rate_limit_refill_per_sec = Some(100.0);
+    ov.rate_limit_max_auth_strikes = Some(4);
+    ov.rate_limit_ban_secs = Some(10);
+    let cfg = HubConfig::from_layers(None, ov, hasher.as_ref()).expect("cfg");
+    let limiter = Arc::new(TokenBucketRateLimiter::new(
+        RateLimiterConfig::from_hub_config(&cfg),
+    ));
+    let hub = Arc::new(HubService::new(SharedHubConfig::new(cfg), hasher, limiter));
+    let sink: Arc<dyn crate::ports::PeerControlSink> = Arc::new(NoopSink);
+
+    // Authenticated Host creates a real channel.
+    let host_peer = hub
+        .register_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 6, 1)), Arc::clone(&sink))
+        .expect("reg host");
+    let (auth_ok, _) = hub
+        .handle_control_msg(
+            host_peer,
+            ControlMsg::AuthRequest {
+                token: Some("HostMasterToken#2026".to_string()),
+                hub_password: Some("HubGateSecret#2026".to_string()),
+            },
+        )
+        .await;
+    assert!(matches!(
+        auth_ok,
+        Some(ControlMsg::AuthResponse {
+            authenticated: true,
+            ..
+        })
+    ));
+
+    let (real_channel_id, real_owner_token) = match hub
+        .handle_control_msg(
+            host_peer,
+            ControlMsg::CreateChannelV2 {
+                password: None,
+                max_peers: 4,
+                chunk_size: 65_536,
+                requested_ttl_secs: Some(600),
+            },
+        )
+        .await
+        .0
+    {
+        Some(ControlMsg::ChannelCreatedV2 {
+            channel_id,
+            owner_token,
+            ..
+        }) => (channel_id, owner_token),
+        other => panic!("expected ChannelCreatedV2, got {other:?}"),
+    };
+
+    let expected_uniform = Some(ControlMsg::Error {
+        code: ErrorCode::AuthFailed,
+        msg: INVALID_CREDENTIALS_MSG.to_string(),
+    });
+
+    // 1. Unauthenticated client attempting CloseChannel & ReclaimChannelOwnership is rejected
+    //    with uniform AuthFailed and accumulates auth failure strikes until silently dropped!
+    let unauth_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 6, 2));
+    let unauth_peer = hub
+        .register_peer(unauth_ip, Arc::clone(&sink))
+        .expect("reg unauth");
+    let (unauth_close, dec1) = hub
+        .handle_control_msg(
+            unauth_peer,
+            ControlMsg::CloseChannel {
+                channel_id: real_channel_id.clone(),
+                owner_token: real_owner_token,
+            },
+        )
+        .await;
+    assert_eq!(unauth_close, expected_uniform);
+    assert!(matches!(dec1, RateLimitDecision::Delay(_)));
+
+    let (unauth_reclaim, dec2) = hub
+        .handle_control_msg(
+            unauth_peer,
+            ControlMsg::ReclaimChannelOwnership {
+                channel_id: real_channel_id.clone(),
+                owner_token: real_owner_token,
+            },
+        )
+        .await;
+    assert_eq!(unauth_reclaim, expected_uniform);
+    assert!(matches!(dec2, RateLimitDecision::Delay(_)));
+
+    // 2. Authenticated attacker probing CloseChannel & ReclaimChannelOwnership:
+    //    Non-existent channel vs existing channel with wrong owner_token MUST return
+    //    byte-for-byte identical `ErrorCode::AuthFailed` ("invalid credentials") AND count strikes!
+    let probe_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 6, 3));
+    let probe_peer = hub
+        .register_peer(probe_ip, Arc::clone(&sink))
+        .expect("reg probe");
+    let (probe_auth, _) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::AuthRequest {
+                token: Some("HostMasterToken#2026".to_string()),
+                hub_password: Some("HubGateSecret#2026".to_string()),
+            },
+        )
+        .await;
+    assert!(matches!(
+        probe_auth,
+        Some(ControlMsg::AuthResponse {
+            authenticated: true,
+            ..
+        })
+    ));
+
+    let mut wrong_token = real_owner_token;
+    wrong_token[0] ^= 0x55;
+
+    // Strike 1: CloseChannel on non-existent channel
+    let (close_missing, d1) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::CloseChannel {
+                channel_id: "ch_does_not_exist_1234".to_string(),
+                owner_token: wrong_token,
+            },
+        )
+        .await;
+    // Strike 2: CloseChannel on existing channel with wrong owner_token
+    let (close_wrong_tok, d2) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::CloseChannel {
+                channel_id: real_channel_id.clone(),
+                owner_token: wrong_token,
+            },
+        )
+        .await;
+    assert_eq!(close_missing, expected_uniform);
+    assert_eq!(close_wrong_tok, expected_uniform);
+    assert_eq!(close_missing, close_wrong_tok);
+    assert!(matches!(d1, RateLimitDecision::Delay(_)));
+    assert!(matches!(d2, RateLimitDecision::Delay(_)));
+
+    // Join real channel as Host, then compare ReclaimChannelOwnership on missing vs wrong token
+    let (joined_ok, _) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::JoinChannel {
+                channel_id: real_channel_id.clone(),
+                password: None,
+                role: PeerRole::Host,
+                nickname: None,
+            },
+        )
+        .await;
+    assert!(matches!(joined_ok, Some(ControlMsg::PeerJoined { .. })));
+
+    // Strike 3: ReclaimChannelOwnership on non-existent channel
+    let (reclaim_missing, d3) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::ReclaimChannelOwnership {
+                channel_id: "ch_does_not_exist_9999".to_string(),
+                owner_token: wrong_token,
+            },
+        )
+        .await;
+    assert_eq!(reclaim_missing, expected_uniform);
+    assert!(matches!(d3, RateLimitDecision::Delay(_)));
+
+    // Strike 4 (= max_auth_strikes): ReclaimChannelOwnership on existing channel with wrong token -> Drop!
+    let (reclaim_wrong_tok, d4) = hub
+        .handle_control_msg(
+            probe_peer,
+            ControlMsg::ReclaimChannelOwnership {
+                channel_id: real_channel_id.clone(),
+                owner_token: wrong_token,
+            },
+        )
+        .await;
+    assert_eq!(reclaim_wrong_tok, None);
+    assert_eq!(d4, RateLimitDecision::Drop);
+
+    // Real channel MUST still be intact and owned by host_peer.
+    let snap = hub.status_snapshot(SocketAddr::from(([127, 0, 0, 1], 4433)));
+    assert_eq!(snap.channels.len(), 1);
+    assert_eq!(snap.channels[0].channel_id, real_channel_id);
 }

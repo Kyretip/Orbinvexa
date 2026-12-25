@@ -51,4 +51,12 @@ pub trait RateLimiterPort: Send + Sync {
 
     /// Returns the sorted list of manually banned IPs.
     fn banned_ips(&self) -> Vec<IpAddr>;
+
+    /// Returns `true` if `ip` is currently banned (manually or via temporary strike ban)
+    /// without inserting or mutating any tracking bucket.
+    fn is_ip_banned(&self, ip: IpAddr) -> bool;
+
+    /// Returns `true` when the tracked-IP table is under high capacity pressure so transport
+    /// adapters can force stateless QUIC `Retry` before allocating new buckets for unvalidated IPs.
+    fn is_under_capacity_pressure(&self) -> bool;
 }

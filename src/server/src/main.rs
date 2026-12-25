@@ -124,6 +124,14 @@ struct CliArgs {
     /// Reject channel creation without a channel password when true (default: false).
     #[arg(long, env = "ORBINVEXA_REQUIRE_CHANNEL_PASSWORD")]
     require_channel_password: Option<bool>,
+
+    /// Global maximum concurrent active channels (default: 1024).
+    #[arg(long, env = "ORBINVEXA_MAX_CHANNELS")]
+    max_channels: Option<usize>,
+
+    /// Maximum seconds an unattached (pre-auth / no-channel) peer may hold a slot (default: 10).
+    #[arg(long, env = "ORBINVEXA_PRE_AUTH_TIMEOUT_SECS")]
+    pre_auth_timeout_secs: Option<u64>,
 }
 
 impl Drop for CliArgs {
@@ -190,6 +198,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_channel_ttl_secs: args.max_channel_ttl_secs,
             master_grace_timeout_secs: args.master_grace_timeout_secs,
             require_channel_password: args.require_channel_password,
+            max_channels: args.max_channels,
+            pre_auth_timeout_secs: args.pre_auth_timeout_secs,
         },
         hasher.as_ref(),
     )?;
@@ -250,7 +260,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hub_config.evict_idle_under_pressure
     );
     println!(
-        " Lifecycle   : default_ttl={}s | max_ttl={} | master_grace={}s | require_ch_pw={}",
+        " Lifecycle   : max_channels={} | pre_auth_timeout={}s | default_ttl={}s | max_ttl={} | master_grace={}s | require_ch_pw={}",
+        hub_config.max_channels,
+        hub_config.pre_auth_timeout_secs,
         hub_config.default_channel_ttl_secs,
         if hub_config.max_channel_ttl_secs == 0 {
             "unlimited".to_string()

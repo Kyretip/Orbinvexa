@@ -11,8 +11,8 @@ use proto::{ChannelId, ControlMsg, ErrorCode, NicknamePolicy, PeerId, PeerRole};
 use rand_core::{OsRng, RngCore};
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::{Zeroize, Zeroizing};
@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::application::PressureController;
 use crate::domain::{
     Channel, ChannelPasswordHash, ChannelRules, ChannelStatusSummary, HubCliOverrides, HubConfig,
-    HubFileConfig, HubStatusSnapshot, Peer, PeerStatusSummary, SharedHubConfig,
+    HubFileConfig, HubStatusSnapshot, Peer, PeerStatusSummary, PressureLevel, SharedHubConfig,
 };
 use crate::error::HubError;
 use crate::ports::{PeerControlSink, RateLimitDecision, RateLimiterPort, RelayEndpointPort};
@@ -66,8 +66,12 @@ pub struct HubService {
     pressure_evict_min_idle: Duration,
     channel_ttl_override: Option<Duration>,
     master_grace_override: Option<Duration>,
+    pre_auth_timeout_override: Option<Duration>,
     dummy_phc: Zeroizing<String>,
     next_peer_id: AtomicU32,
+    /// Short-lived synchronous critical-section guard serializing atomic peer<->channel
+    /// membership transitions (never held across `.await` or I/O) to eliminate KDF TOCTOU races.
+    membership_lock: Mutex<()>,
     peers: DashMap<PeerId, PeerEntry>,
     channels: DashMap<ChannelId, Channel>,
 }
@@ -100,9 +104,11 @@ impl HubService {
             pressure_evict_min_idle: DEFAULT_PRESSURE_EVICT_MIN_IDLE,
             channel_ttl_override: None,
             master_grace_override: None,
+            pre_auth_timeout_override: None,
             dummy_phc,
             // PeerId(0) is reserved for PeerId::HUB
             next_peer_id: AtomicU32::new(1),
+            membership_lock: Mutex::new(()),
             peers: DashMap::new(),
             channels: DashMap::new(),
         }
@@ -132,11 +138,31 @@ impl HubService {
         self
     }
 
+    /// Overrides the pre-auth slot squatting timeout duration (useful for sub-second tests).
+    pub fn with_pre_auth_timeout_override(mut self, timeout: Duration) -> Self {
+        self.pre_auth_timeout_override = Some(timeout);
+        self
+    }
+
     #[inline]
     fn effective_master_grace(&self) -> Duration {
         self.master_grace_override.unwrap_or_else(|| {
             Duration::from_secs(self.config.snapshot().master_grace_timeout_secs)
         })
+    }
+
+    #[inline]
+    fn effective_pre_auth_timeout(&self) -> Duration {
+        self.pre_auth_timeout_override.unwrap_or_else(|| {
+            Duration::from_secs(self.config.snapshot().pre_auth_timeout_secs)
+        })
+    }
+
+    #[inline]
+    fn lock_membership(&self) -> MutexGuard<'_, ()> {
+        self.membership_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns a reference to the shared runtime configuration.
@@ -234,9 +260,20 @@ impl HubService {
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let remote_ip = match self.peers.get(&peer_id) {
             Some(entry) => {
-                entry
-                    .last_activity_epoch_ms
-                    .store(now_epoch_ms(), Ordering::Relaxed);
+                // ORBX-05: Only authenticated peers attached to a channel may refresh their
+                // activity clock via control messages. Pre-auth / unattached invalid traffic
+                // cannot extend slot lifetime.
+                let cfg_snap = self.config.snapshot();
+                let auth_complete = entry.peer.channel_id.is_some()
+                    && (!cfg_snap.require_hub_auth || entry.peer.hub_authenticated)
+                    && (entry.peer.role != Some(PeerRole::Host)
+                        || !cfg_snap.require_host_auth
+                        || entry.peer.host_authenticated);
+                if auth_complete {
+                    entry
+                        .last_activity_epoch_ms
+                        .store(now_epoch_ms(), Ordering::Relaxed);
+                }
                 entry.peer.remote_ip
             }
             None => {
@@ -316,17 +353,30 @@ impl HubService {
                 channel_id,
                 mut owner_token,
             } => {
-                let res = self.handle_close_channel_msg(peer_id, &channel_id, &owner_token, endpoint);
+                let res = self.handle_close_channel_msg(
+                    peer_id,
+                    remote_ip,
+                    &channel_id,
+                    &owner_token,
+                    endpoint,
+                    rate_decision,
+                );
                 owner_token.zeroize();
-                (Some(res), rate_decision)
+                res
             }
             ControlMsg::ReclaimChannelOwnership {
                 channel_id,
                 mut owner_token,
             } => {
-                let res = self.handle_reclaim_ownership(peer_id, &channel_id, &owner_token);
+                let res = self.handle_reclaim_ownership(
+                    peer_id,
+                    remote_ip,
+                    &channel_id,
+                    &owner_token,
+                    rate_decision,
+                );
                 owner_token.zeroize();
-                (Some(res), rate_decision)
+                res
             }
             ControlMsg::JoinChannel {
                 channel_id,
@@ -415,22 +465,23 @@ impl HubService {
         endpoint: Option<&dyn RelayEndpointPort>,
     ) {
         let reason_str = reason.into();
-        let removed = self.peers.remove(&peer_id);
-        let Some((_, entry)) = removed else {
-            return;
-        };
-        self.pressure.set_connection_counts(
-            self.peers.len(),
-            self.config.snapshot().max_total_connections,
-        );
-
-        let Some(channel_id) = entry.peer.channel_id else {
-            return;
-        };
-
         let grace = self.effective_master_grace();
         let mut close_immediately = false;
         let remaining_peers: Vec<PeerId> = {
+            let _guard = self.lock_membership();
+            let removed = self.peers.remove(&peer_id);
+            let Some((_, entry)) = removed else {
+                return;
+            };
+            self.pressure.set_connection_counts(
+                self.peers.len(),
+                self.config.snapshot().max_total_connections,
+            );
+
+            let Some(channel_id) = entry.peer.channel_id else {
+                return;
+            };
+
             let mut should_remove_channel = false;
             let remaining = if let Some(mut channel) = self.channels.get_mut(&channel_id) {
                 let left = channel.remove_peer(peer_id);
@@ -452,23 +503,28 @@ impl HubService {
             if should_remove_channel {
                 self.channels.remove(&channel_id);
             }
+
+            if close_immediately {
+                for &other_id in &remaining {
+                    self.peers.remove(&other_id);
+                }
+                self.pressure.set_connection_counts(
+                    self.peers.len(),
+                    self.config.snapshot().max_total_connections,
+                );
+            }
             remaining
         };
 
         if close_immediately {
-            for other_id in remaining_peers {
-                self.peers.remove(&other_id);
-                if let Some(ep) = endpoint {
+            if let Some(ep) = endpoint {
+                for other_id in remaining_peers {
                     let _ = ep.disconnect_peer(
                         other_id,
                         "channel closed: master disconnected (grace=0s)",
                     );
                 }
             }
-            self.pressure.set_connection_counts(
-                self.peers.len(),
-                self.config.snapshot().max_total_connections,
-            );
             return;
         }
 
@@ -509,24 +565,29 @@ impl HubService {
         endpoint: &dyn RelayEndpointPort,
     ) -> Result<usize, HubError> {
         let channel_id = ChannelId::new(channel_id_raw)?;
-        let Some((_, channel)) = self.channels.remove(&channel_id) else {
-            return Err(HubError::domain(
-                ErrorCode::ChannelNotFound,
-                format!("channel '{channel_id}' not found"),
-            ));
+        let peer_ids: Vec<PeerId> = {
+            let _guard = self.lock_membership();
+            let Some((_, channel)) = self.channels.remove(&channel_id) else {
+                return Err(HubError::domain(
+                    ErrorCode::ChannelNotFound,
+                    format!("channel '{channel_id}' not found"),
+                ));
+            };
+            let ids: Vec<PeerId> = channel.peers.keys().copied().collect();
+            for &peer_id in &ids {
+                self.peers.remove(&peer_id);
+            }
+            self.pressure.set_connection_counts(
+                self.peers.len(),
+                self.config.snapshot().max_total_connections,
+            );
+            ids
         };
 
-        let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
         let count = peer_ids.len();
-
         for peer_id in peer_ids {
-            self.peers.remove(&peer_id);
             let _ = endpoint.disconnect_peer(peer_id, "channel closed by hub administrator");
         }
-        self.pressure.set_connection_counts(
-            self.peers.len(),
-            self.config.snapshot().max_total_connections,
-        );
 
         Ok(count)
     }
@@ -559,158 +620,271 @@ impl HubService {
             })
             .collect();
 
+        if expired.is_empty() {
+            return 0;
+        }
+
+        let mut to_disconnect: Vec<(PeerId, &'static str)> = Vec::new();
         let mut closed_channels = 0usize;
-        for (channel_id, reason) in expired {
-            if let Some((_, channel)) = self.channels.remove(&channel_id) {
-                closed_channels += 1;
-                let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
-                for pid in peer_ids {
-                    self.peers.remove(&pid);
-                    let _ = endpoint.disconnect_peer(pid, reason);
+        {
+            let _guard = self.lock_membership();
+            for (channel_id, reason) in expired {
+                if let Some((_, channel)) = self.channels.remove(&channel_id) {
+                    closed_channels += 1;
+                    for pid in channel.peers.keys().copied() {
+                        self.peers.remove(&pid);
+                        to_disconnect.push((pid, reason));
+                    }
                 }
+            }
+            if closed_channels > 0 {
+                self.pressure.set_connection_counts(
+                    self.peers.len(),
+                    self.config.snapshot().max_total_connections,
+                );
             }
         }
 
-        if closed_channels > 0 {
-            self.pressure.set_connection_counts(
-                self.peers.len(),
-                self.config.snapshot().max_total_connections,
-            );
+        for (pid, reason) in to_disconnect {
+            let _ = endpoint.disconnect_peer(pid, reason);
         }
 
         closed_channels
     }
 
-    /// Handles owner-authenticated `ControlMsg::CloseChannel`.
+    /// Handles owner-authenticated `ControlMsg::CloseChannel` with Hub/Host auth enforcement
+    /// and uniform Anti-Oracle responses (ORBX-06).
     fn handle_close_channel_msg(
         &self,
         requester_id: PeerId,
+        remote_ip: IpAddr,
         channel_id_raw: &str,
         owner_token: &[u8; 32],
         endpoint: Option<&dyn RelayEndpointPort>,
-    ) -> ControlMsg {
+        rate_decision: RateLimitDecision,
+    ) -> (Option<ControlMsg>, RateLimitDecision) {
+        let cfg = self.config.snapshot();
+        let (hub_authed, host_authed) = match self.peers.get(&requester_id) {
+            Some(e) => (e.peer.hub_authenticated, e.peer.host_authenticated),
+            None => {
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::PeerNotFound,
+                        msg: "peer not registered".to_string(),
+                    }),
+                    rate_decision,
+                );
+            }
+        };
+
+        if (cfg.require_hub_auth && !hub_authed) || (cfg.require_host_auth && !host_authed) {
+            let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+            if matches!(penalty, RateLimitDecision::Drop) {
+                return (None, RateLimitDecision::Drop);
+            }
+            return (
+                Some(ControlMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    msg: INVALID_CREDENTIALS_MSG.to_string(),
+                }),
+                penalty,
+            );
+        }
+
         let channel_id = match ChannelId::new(channel_id_raw) {
             Ok(id) => id,
             Err(err) => {
-                return ControlMsg::Error {
-                    code: ErrorCode::InvalidMessage,
-                    msg: err.to_string(),
-                };
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::InvalidMessage,
+                        msg: err.to_string(),
+                    }),
+                    rate_decision,
+                );
             }
         };
 
-        let authorized = match self.channels.get(&channel_id) {
-            Some(ch) => ch.verify_owner_token(owner_token),
-            None => {
-                return ControlMsg::Error {
-                    code: ErrorCode::ChannelNotFound,
-                    msg: format!("channel '{channel_id}' not found"),
-                };
-            }
-        };
+        // Constant-work pre-check + atomic verification/removal under membership lock.
+        // Non-existent channel and invalid `owner_token` MUST return identical `AuthFailed`
+        // (`"invalid credentials"`) and record an auth failure strike (Anti-Oracle).
+        let _ = crypto::hash_bytes(owner_token);
+        let peers_to_disconnect: Vec<PeerId> = {
+            let _guard = self.lock_membership();
+            let authorized = self
+                .channels
+                .get(&channel_id)
+                .is_some_and(|ch| ch.verify_owner_token(owner_token));
 
-        if !authorized {
-            return ControlMsg::Error {
-                code: ErrorCode::PermissionDenied,
-                msg: "permission denied: invalid channel owner_token".to_string(),
-            };
-        }
-
-        let Some((_, channel)) = self.channels.remove(&channel_id) else {
-            return ControlMsg::Error {
-                code: ErrorCode::ChannelNotFound,
-                msg: format!("channel '{channel_id}' not found"),
-            };
-        };
-
-        let peer_ids: Vec<PeerId> = channel.peers.keys().copied().collect();
-        let mut disconnected_peers = 0u32;
-
-        for pid in peer_ids {
-            if pid == requester_id {
-                if let Some(mut entry) = self.peers.get_mut(&pid) {
-                    entry.peer.channel_id = None;
-                    entry.peer.role = None;
+            if !authorized {
+                drop(_guard);
+                let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                if matches!(penalty, RateLimitDecision::Drop) {
+                    return (None, RateLimitDecision::Drop);
                 }
-                continue;
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
+                    }),
+                    penalty,
+                );
             }
-            self.peers.remove(&pid);
-            disconnected_peers = disconnected_peers.saturating_add(1);
-            if let Some(ep) = endpoint {
+
+            let Some((_, channel)) = self.channels.remove(&channel_id) else {
+                drop(_guard);
+                let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                if matches!(penalty, RateLimitDecision::Drop) {
+                    return (None, RateLimitDecision::Drop);
+                }
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
+                    }),
+                    penalty,
+                );
+            };
+
+            let mut others = Vec::with_capacity(channel.peers.len());
+            for pid in channel.peers.keys().copied() {
+                if pid == requester_id {
+                    if let Some(mut entry) = self.peers.get_mut(&pid) {
+                        entry.peer.channel_id = None;
+                        entry.peer.role = None;
+                    }
+                    continue;
+                }
+                self.peers.remove(&pid);
+                others.push(pid);
+            }
+            self.pressure.set_connection_counts(
+                self.peers.len(),
+                self.config.snapshot().max_total_connections,
+            );
+            others
+        };
+
+        let disconnected_peers = peers_to_disconnect.len().min(u32::MAX as usize) as u32;
+        if let Some(ep) = endpoint {
+            for pid in peers_to_disconnect {
                 let _ = ep.disconnect_peer(pid, "channel closed by owner");
             }
         }
-        self.pressure.set_connection_counts(
-            self.peers.len(),
-            self.config.snapshot().max_total_connections,
-        );
 
-        ControlMsg::ChannelClosed {
-            channel_id: channel_id.into_inner(),
-            disconnected_peers,
-        }
+        (
+            Some(ControlMsg::ChannelClosed {
+                channel_id: channel_id.into_inner(),
+                disconnected_peers,
+            }),
+            rate_decision,
+        )
     }
 
-    /// Handles owner-authenticated `ControlMsg::ReclaimChannelOwnership` during the grace window.
+    /// Handles owner-authenticated `ControlMsg::ReclaimChannelOwnership` during the grace window
+    /// with Hub/Host auth enforcement and uniform Anti-Oracle responses (ORBX-06).
     fn handle_reclaim_ownership(
         &self,
         requester_id: PeerId,
+        remote_ip: IpAddr,
         channel_id_raw: &str,
         owner_token: &[u8; 32],
-    ) -> ControlMsg {
+        rate_decision: RateLimitDecision,
+    ) -> (Option<ControlMsg>, RateLimitDecision) {
+        let cfg = self.config.snapshot();
+        let (hub_authed, host_authed) = match self.peers.get(&requester_id) {
+            Some(e) => (e.peer.hub_authenticated, e.peer.host_authenticated),
+            None => {
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::PeerNotFound,
+                        msg: "peer not registered".to_string(),
+                    }),
+                    rate_decision,
+                );
+            }
+        };
+
+        if (cfg.require_hub_auth && !hub_authed) || (cfg.require_host_auth && !host_authed) {
+            let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+            if matches!(penalty, RateLimitDecision::Drop) {
+                return (None, RateLimitDecision::Drop);
+            }
+            return (
+                Some(ControlMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    msg: INVALID_CREDENTIALS_MSG.to_string(),
+                }),
+                penalty,
+            );
+        }
+
         let channel_id = match ChannelId::new(channel_id_raw) {
             Ok(id) => id,
             Err(err) => {
-                return ControlMsg::Error {
-                    code: ErrorCode::InvalidMessage,
-                    msg: err.to_string(),
-                };
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::InvalidMessage,
+                        msg: err.to_string(),
+                    }),
+                    rate_decision,
+                );
             }
         };
 
-        let peer_in_channel = self
-            .peers
-            .get(&requester_id)
-            .and_then(|e| e.peer.channel_id.clone())
-            .is_some_and(|cid| cid == channel_id);
-        if !peer_in_channel {
-            return ControlMsg::Error {
-                code: ErrorCode::PermissionDenied,
-                msg: "must join channel before reclaiming ownership".to_string(),
-            };
-        }
+        let _ = crypto::hash_bytes(owner_token);
+        let remaining_ttl_secs = {
+            let _guard = self.lock_membership();
+            let peer_in_channel = self
+                .peers
+                .get(&requester_id)
+                .and_then(|e| e.peer.channel_id.clone())
+                .is_some_and(|cid| cid == channel_id);
 
-        let mut ch = match self.channels.get_mut(&channel_id) {
-            Some(c) => c,
-            None => {
-                return ControlMsg::Error {
-                    code: ErrorCode::ChannelNotFound,
-                    msg: format!("channel '{channel_id}' not found"),
-                };
+            let reclaim_res = if peer_in_channel {
+                if let Some(mut ch) = self.channels.get_mut(&channel_id) {
+                    if ch.verify_owner_token(owner_token) {
+                        ch.owner_peer_id = Some(requester_id);
+                        ch.owner_disconnected_at = None;
+                        ch.peers.insert(requester_id, PeerRole::Host);
+                        Some(ch.remaining_ttl_secs(Instant::now()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some(ttl_secs) = reclaim_res else {
+                drop(_guard);
+                let penalty = self.rate_limiter.record_auth_failure(remote_ip);
+                if matches!(penalty, RateLimitDecision::Drop) {
+                    return (None, RateLimitDecision::Drop);
+                }
+                return (
+                    Some(ControlMsg::Error {
+                        code: ErrorCode::AuthFailed,
+                        msg: INVALID_CREDENTIALS_MSG.to_string(),
+                    }),
+                    penalty,
+                );
+            };
+
+            if let Some(mut entry) = self.peers.get_mut(&requester_id) {
+                entry.peer.role = Some(PeerRole::Host);
             }
+            ttl_secs
         };
 
-        if !ch.verify_owner_token(owner_token) {
-            return ControlMsg::Error {
-                code: ErrorCode::PermissionDenied,
-                msg: "permission denied: invalid channel owner_token".to_string(),
-            };
-        }
-
-        ch.owner_peer_id = Some(requester_id);
-        ch.owner_disconnected_at = None;
-        ch.peers.insert(requester_id, PeerRole::Host);
-        let remaining_ttl_secs = ch.remaining_ttl_secs(Instant::now());
-        drop(ch);
-
-        if let Some(mut entry) = self.peers.get_mut(&requester_id) {
-            entry.peer.role = Some(PeerRole::Host);
-        }
-
-        ControlMsg::OwnershipReclaimed {
-            channel_id: channel_id.into_inner(),
-            effective_ttl_secs: remaining_ttl_secs,
-        }
+        (
+            Some(ControlMsg::OwnershipReclaimed {
+                channel_id: channel_id.into_inner(),
+                effective_ttl_secs: remaining_ttl_secs,
+            }),
+            rate_decision,
+        )
     }
 
     /// Adds `ip` to the live manual IP blocklist.
@@ -865,30 +1039,55 @@ impl HubService {
     }
 
     /// Evaluates idle sessions and evicts:
+    /// 0. Unconditionally (regardless of pressure): any unattached (`channel_id.is_none()`) peer
+    ///    whose `connected_at.elapsed() >= pre_auth_timeout` (ORBX-05 pre-auth slot squatting shield).
     /// 1. Any peer exceeding explicit `idle_session_timeout_secs` (if configured), and
-    /// 2. Under critical load (`Red` / `>= 90%` capacity) when `evict_idle_under_pressure = true`,
-    ///    the longest-idle sessions that have been silent longer than `pressure_evict_min_idle`.
+    /// 2. Under `Yellow` / `Red` pressure when `evict_idle_under_pressure = true`, evicts
+    ///    unattached (`channel_id.is_none()`) peers with absolute first priority, and under
+    ///    critical load (`Red` / `>= 90%`) evicts longest-idle sessions silent longer than
+    ///    `pressure_evict_min_idle`.
     ///
     /// Evicted peers receive an explicit `ErrorCode::IdleEvicted` control notice (best-effort)
     /// and a clear `IdleEvicted` QUIC connection close reason without disturbing active peers.
     pub fn sweep_idle_peers(&self, endpoint: &dyn RelayEndpointPort) -> Vec<PeerId> {
         let cfg = self.config.snapshot();
+        let now_inst = Instant::now();
         let now_ms = now_epoch_ms();
+        let pre_auth_timeout = self.effective_pre_auth_timeout();
         let mut evicted_ids = Vec::new();
         let mut already_marked = HashSet::new();
 
-        // Snapshot peer activity timestamps without holding DashMap shard locks during eviction.
-        let mut peer_activity: Vec<(PeerId, u64)> = self
+        // Snapshot peer metadata without holding DashMap shard locks during eviction.
+        // Tuple: (PeerId, connected_at, has_channel, last_activity_epoch_ms)
+        let mut peer_snapshot: Vec<(PeerId, Instant, bool, u64)> = self
             .peers
             .iter()
-            .map(|e| (*e.key(), e.last_activity_epoch_ms.load(Ordering::Relaxed)))
+            .map(|e| {
+                (
+                    *e.key(),
+                    e.peer.connected_at,
+                    e.peer.channel_id.is_some(),
+                    e.last_activity_epoch_ms.load(Ordering::Relaxed),
+                )
+            })
             .collect();
+
+        // Phase 0 (ORBX-05): Unconditional pre-auth / unattached timeout regardless of pressure.
+        for &(peer_id, connected_at, has_channel, _) in &peer_snapshot {
+            if !has_channel && now_inst.saturating_duration_since(connected_at) >= pre_auth_timeout {
+                let reason = "IdleEvicted: pre-auth timeout exceeded";
+                self.evict_single_idle_peer(peer_id, reason, endpoint);
+                already_marked.insert(peer_id);
+                evicted_ids.push(peer_id);
+            }
+        }
 
         // Phase A: Explicit hard idle session timeout (`idle_session_timeout_secs: Some(N)`).
         if let Some(timeout_secs) = cfg.idle_session_timeout_secs {
             let timeout_ms = timeout_secs.saturating_mul(1000);
-            for &(peer_id, last_ms) in &peer_activity {
-                if now_ms.saturating_sub(last_ms) >= timeout_ms {
+            for &(peer_id, _, _, last_ms) in &peer_snapshot {
+                if !already_marked.contains(&peer_id) && now_ms.saturating_sub(last_ms) >= timeout_ms
+                {
                     let reason = format!(
                         "IdleEvicted: session idle for >= {timeout_secs}s"
                     );
@@ -899,31 +1098,65 @@ impl HubService {
             }
         }
 
-        // Phase B: Critical-pressure eviction (`Red` or `>= 90%` capacity) when enabled.
-        if cfg.evict_idle_under_pressure && self.pressure.is_critical_pressure() {
-            let min_idle_ms = self
-                .pressure_evict_min_idle
-                .as_millis()
-                .min(u64::MAX as u128) as u64;
+        // Phase B: Pressure eviction (`Yellow` / `Red` or `>= 90%` capacity) when enabled.
+        // Unattached (`channel_id.is_none()`) peers ALWAYS get strict first eviction priority.
+        if cfg.evict_idle_under_pressure {
+            let is_critical = self.pressure.is_critical_pressure();
+            let is_yellow = self.pressure.level() == PressureLevel::Yellow;
 
-            peer_activity.retain(|(pid, last_ms)| {
-                !already_marked.contains(pid) && now_ms.saturating_sub(*last_ms) >= min_idle_ms
-            });
-            // Longest-idle peer first (oldest timestamp).
-            peer_activity.sort_by_key(|(pid, last_ms)| (*last_ms, pid.as_u32()));
+            if is_critical || is_yellow {
+                let min_idle_ms = self
+                    .pressure_evict_min_idle
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
 
-            let remaining_active = self.peers.len();
-            let target_below = (cfg.max_total_connections.saturating_mul(85)) / 100;
-            let desired_evictions = if remaining_active > target_below {
-                remaining_active.saturating_sub(target_below).max(1)
-            } else {
-                1
-            };
+                if is_critical {
+                    peer_snapshot.retain(|(pid, _, _, last_ms)| {
+                        !already_marked.contains(pid)
+                            && now_ms.saturating_sub(*last_ms) >= min_idle_ms
+                    });
+                    // Priority 1: `has_channel == false` (pre-auth / unattached) first.
+                    // Priority 2: Longest-idle peer first (oldest timestamp).
+                    peer_snapshot.sort_by_key(|(pid, _, has_channel, last_ms)| {
+                        (*has_channel, *last_ms, pid.as_u32())
+                    });
 
-            for (peer_id, _) in peer_activity.into_iter().take(desired_evictions) {
-                let reason = "IdleEvicted: evicted longest-idle session under critical hub load";
-                self.evict_single_idle_peer(peer_id, reason, endpoint);
-                evicted_ids.push(peer_id);
+                    let remaining_active = self.peers.len();
+                    let target_below = (cfg.max_total_connections.saturating_mul(85)) / 100;
+                    let desired_evictions = if remaining_active > target_below {
+                        remaining_active.saturating_sub(target_below).max(1)
+                    } else {
+                        1
+                    };
+
+                    for (peer_id, _, has_channel, _) in
+                        peer_snapshot.into_iter().take(desired_evictions)
+                    {
+                        let reason = if has_channel {
+                            "IdleEvicted: evicted longest-idle session under critical hub load"
+                        } else {
+                            "IdleEvicted: evicted unattached pre-auth session under hub load"
+                        };
+                        self.evict_single_idle_peer(peer_id, reason, endpoint);
+                        evicted_ids.push(peer_id);
+                    }
+                } else {
+                    // Yellow pressure: shed idle unattached (`channel_id.is_none()`) peers first
+                    // without disturbing attached channel members.
+                    peer_snapshot.retain(|(pid, _, has_channel, last_ms)| {
+                        !*has_channel
+                            && !already_marked.contains(pid)
+                            && now_ms.saturating_sub(*last_ms) >= min_idle_ms
+                    });
+                    peer_snapshot.sort_by_key(|(pid, _, _, last_ms)| (*last_ms, pid.as_u32()));
+
+                    for (peer_id, _, _, _) in peer_snapshot {
+                        let reason =
+                            "IdleEvicted: evicted unattached pre-auth session under yellow pressure";
+                        self.evict_single_idle_peer(peer_id, reason, endpoint);
+                        evicted_ids.push(peer_id);
+                    }
+                }
             }
         }
 
@@ -1169,6 +1402,13 @@ impl HubService {
             };
         }
 
+        if self.channels.len() >= cfg.max_channels {
+            return ControlMsg::Error {
+                code: ErrorCode::RateLimited,
+                msg: format!("hub reached max_channels ({})", cfg.max_channels),
+            };
+        }
+
         if cfg.require_channel_password && password.is_none() {
             return ControlMsg::Error {
                 code: ErrorCode::PolicyViolation,
@@ -1265,11 +1505,40 @@ impl HubService {
             owner_token_hash,
             effective_ttl,
         );
-        self.channels.insert(channel_id.clone(), channel);
 
-        if let Some(mut entry) = self.peers.get_mut(&peer_id) {
-            entry.peer.channel_id = Some(channel_id.clone());
-            entry.peer.role = Some(PeerRole::Host);
+        // ORBX-03: Atomic post-KDF commit under membership_lock prevents TOCTOU leaks
+        // (peer disconnect/kick/re-attachment or global max_channels exhaustion during Argon2id).
+        {
+            let _guard = self.lock_membership();
+            let latest_cfg = self.config.snapshot();
+            if self.channels.len() >= latest_cfg.max_channels {
+                return ControlMsg::Error {
+                    code: ErrorCode::RateLimited,
+                    msg: format!("hub reached max_channels ({})", latest_cfg.max_channels),
+                };
+            }
+            match self.peers.get_mut(&peer_id) {
+                Some(mut entry) => {
+                    if entry.peer.channel_id.is_some() {
+                        return ControlMsg::Error {
+                            code: ErrorCode::InvalidMessage,
+                            msg: "peer is already attached to a channel".to_string(),
+                        };
+                    }
+                    entry.peer.channel_id = Some(channel_id.clone());
+                    entry.peer.role = Some(PeerRole::Host);
+                    entry
+                        .last_activity_epoch_ms
+                        .store(now_epoch_ms(), Ordering::Relaxed);
+                }
+                None => {
+                    return ControlMsg::Error {
+                        code: ErrorCode::PeerNotFound,
+                        msg: "peer disconnected during channel creation".to_string(),
+                    };
+                }
+            }
+            self.channels.insert(channel_id.clone(), channel);
         }
 
         if is_v2 {
@@ -1302,38 +1571,53 @@ impl HubService {
     ) -> (Option<ControlMsg>, RateLimitDecision) {
         let cfg = self.config.snapshot();
 
-        if cfg.require_hub_auth {
-            let hub_authed = self
-                .peers
-                .get(&peer_id)
-                .map(|e| e.peer.hub_authenticated)
-                .unwrap_or(false);
-            if !hub_authed {
+        let (hub_authed, host_authed, already_in_channel) = match self.peers.get(&peer_id) {
+            Some(e) => (
+                e.peer.hub_authenticated,
+                e.peer.host_authenticated,
+                e.peer.channel_id.is_some(),
+            ),
+            None => {
                 return (
                     Some(ControlMsg::Error {
-                        code: ErrorCode::AuthFailed,
-                        msg: "hub access password required before joining a channel".to_string(),
+                        code: ErrorCode::PeerNotFound,
+                        msg: "peer not registered".to_string(),
                     }),
                     RateLimitDecision::Allow,
                 );
             }
+        };
+
+        // ORBX-03: Immediately reject double JoinChannel before any KDF work so a peer can
+        // never attach to two channels or leave ghost records in its previous channel.
+        if already_in_channel {
+            return (
+                Some(ControlMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    msg: "peer is already attached to a channel".to_string(),
+                }),
+                RateLimitDecision::Allow,
+            );
         }
 
-        if role == PeerRole::Host && cfg.require_host_auth {
-            let host_authed = self
-                .peers
-                .get(&peer_id)
-                .map(|e| e.peer.host_authenticated)
-                .unwrap_or(false);
-            if !host_authed {
-                return (
-                    Some(ControlMsg::Error {
-                        code: ErrorCode::AuthFailed,
-                        msg: "host authentication required for Host role".to_string(),
-                    }),
-                    RateLimitDecision::Allow,
-                );
-            }
+        if cfg.require_hub_auth && !hub_authed {
+            return (
+                Some(ControlMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    msg: "hub access password required before joining a channel".to_string(),
+                }),
+                RateLimitDecision::Allow,
+            );
+        }
+
+        if role == PeerRole::Host && cfg.require_host_auth && !host_authed {
+            return (
+                Some(ControlMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    msg: "host authentication required for Host role".to_string(),
+                }),
+                RateLimitDecision::Allow,
+            );
         }
 
         let channel_id = match ChannelId::new(channel_id_raw) {
@@ -1436,42 +1720,94 @@ impl HubService {
                 .map(|s| s.chars().take(64).collect::<String>()),
         };
 
+        // ORBX-03: Atomic post-KDF membership verification & commit under membership_lock.
+        // Ensures peer is still connected and still unattached (`channel_id.is_none()`),
+        // preventing ghost peers or split-brain channel membership after Argon2id finishes.
         let existing_peers: Vec<(PeerId, PeerRole)> = {
-            let Some(mut channel) = self.channels.get_mut(&channel_id) else {
-                return (
-                    Some(ControlMsg::Error {
-                        code: ErrorCode::ChannelNotFound,
-                        msg: format!("channel '{channel_id}' no longer exists"),
-                    }),
-                    RateLimitDecision::Allow,
-                );
+            let _guard = self.lock_membership();
+            match self.peers.get(&peer_id) {
+                Some(entry) => {
+                    if entry.peer.channel_id.is_some() {
+                        return (
+                            Some(ControlMsg::Error {
+                                code: ErrorCode::InvalidMessage,
+                                msg: "peer is already attached to a channel".to_string(),
+                            }),
+                            RateLimitDecision::Allow,
+                        );
+                    }
+                }
+                None => {
+                    return (
+                        Some(ControlMsg::Error {
+                            code: ErrorCode::PeerNotFound,
+                            msg: "peer disconnected during channel join".to_string(),
+                        }),
+                        RateLimitDecision::Allow,
+                    );
+                }
+            }
+
+            let latest_max_peers = self.config.snapshot().max_peers_per_channel;
+            let list: Vec<(PeerId, PeerRole)> = {
+                let Some(mut channel) = self.channels.get_mut(&channel_id) else {
+                    return (
+                        Some(ControlMsg::Error {
+                            code: ErrorCode::ChannelNotFound,
+                            msg: format!("channel '{channel_id}' no longer exists"),
+                        }),
+                        RateLimitDecision::Allow,
+                    );
+                };
+
+                if let Err(err) = channel.add_peer(peer_id, role, latest_max_peers) {
+                    return (
+                        Some(ControlMsg::Error {
+                            code: err.error_code(),
+                            msg: err.to_string(),
+                        }),
+                        RateLimitDecision::Allow,
+                    );
+                }
+
+                let mut peers_list: Vec<(PeerId, PeerRole)> = channel
+                    .peers
+                    .iter()
+                    .filter(|(id, _)| **id != peer_id)
+                    .map(|(id, r)| (*id, *r))
+                    .collect();
+                peers_list.sort_by_key(|(id, _)| id.as_u32());
+                peers_list
             };
 
-            if let Err(err) = channel.add_peer(peer_id, role, cfg.max_peers_per_channel) {
+            if let Some(mut entry) = self.peers.get_mut(&peer_id) {
+                entry.peer.channel_id = Some(channel_id.clone());
+                entry.peer.role = Some(role);
+                entry.peer.nickname = effective_nickname.clone();
+                entry
+                    .last_activity_epoch_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
+            } else {
+                // Defensive rollback if peer vanished unexpectedly: never leave a ghost peer.
+                let mut remove_empty = false;
+                if let Some(mut channel) = self.channels.get_mut(&channel_id) {
+                    channel.remove_peer(peer_id);
+                    remove_empty = channel.is_empty();
+                }
+                if remove_empty {
+                    self.channels.remove(&channel_id);
+                }
                 return (
                     Some(ControlMsg::Error {
-                        code: err.error_code(),
-                        msg: err.to_string(),
+                        code: ErrorCode::PeerNotFound,
+                        msg: "peer disconnected during channel join".to_string(),
                     }),
                     RateLimitDecision::Allow,
                 );
             }
 
-            let mut list: Vec<(PeerId, PeerRole)> = channel
-                .peers
-                .iter()
-                .filter(|(id, _)| **id != peer_id)
-                .map(|(id, r)| (*id, *r))
-                .collect();
-            list.sort_by_key(|(id, _)| id.as_u32());
             list
         };
-
-        if let Some(mut entry) = self.peers.get_mut(&peer_id) {
-            entry.peer.channel_id = Some(channel_id.clone());
-            entry.peer.role = Some(role);
-            entry.peer.nickname = effective_nickname.clone();
-        }
 
         let joined_msg = ControlMsg::PeerJoined {
             channel_id: channel_id.as_str().to_string(),

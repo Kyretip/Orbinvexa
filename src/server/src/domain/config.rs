@@ -35,6 +35,10 @@ pub const DEFAULT_MAX_CHANNEL_TTL_SECS: u64 = 86_400;
 pub const DEFAULT_MASTER_GRACE_TIMEOUT_SECS: u64 = 180;
 /// Default policy for requiring channel passwords (`false` allows explicit local `--no-channel-password`).
 pub const DEFAULT_REQUIRE_CHANNEL_PASSWORD: bool = false;
+/// Default global upper bound on concurrent active channels (ORBX-03).
+pub const DEFAULT_MAX_CHANNELS: usize = 1024;
+/// Default timeout in seconds for unattached (pre-auth / no-channel) connections (ORBX-05).
+pub const DEFAULT_PRE_AUTH_TIMEOUT_SECS: u64 = 10;
 
 /// Safe default concurrency cap for `Argon2id` password hashing/verification (19.5 MiB/call):
 /// `available_parallelism.clamp(1, 4).min(2)` (2 on typical servers, 1 on single-core VMs).
@@ -125,6 +129,8 @@ pub struct HubFileConfig {
     pub max_channel_ttl_secs: Option<u64>,
     pub master_grace_timeout_secs: Option<u64>,
     pub require_channel_password: Option<bool>,
+    pub max_channels: Option<usize>,
+    pub pre_auth_timeout_secs: Option<u64>,
 }
 
 impl Drop for HubFileConfig {
@@ -227,6 +233,8 @@ pub struct HubCliOverrides {
     pub max_channel_ttl_secs: Option<u64>,
     pub master_grace_timeout_secs: Option<u64>,
     pub require_channel_password: Option<bool>,
+    pub max_channels: Option<usize>,
+    pub pre_auth_timeout_secs: Option<u64>,
 }
 
 impl Drop for HubCliOverrides {
@@ -274,6 +282,10 @@ pub struct HubConfig {
     pub master_grace_timeout_secs: u64,
     /// When `true`, Hub rejects channel creation requests without a password (default: `false`).
     pub require_channel_password: bool,
+    /// Global maximum concurrent active channels (default: 1024).
+    pub max_channels: usize,
+    /// Maximum seconds a peer may remain connected without joining/creating a channel (default: 10).
+    pub pre_auth_timeout_secs: u64,
 }
 
 impl Default for HubConfig {
@@ -306,6 +318,8 @@ impl Default for HubConfig {
             max_channel_ttl_secs: DEFAULT_MAX_CHANNEL_TTL_SECS,
             master_grace_timeout_secs: DEFAULT_MASTER_GRACE_TIMEOUT_SECS,
             require_channel_password: DEFAULT_REQUIRE_CHANNEL_PASSWORD,
+            max_channels: DEFAULT_MAX_CHANNELS,
+            pre_auth_timeout_secs: DEFAULT_PRE_AUTH_TIMEOUT_SECS,
         }
     }
 }
@@ -417,6 +431,16 @@ impl HubConfig {
                 "max_concurrent_kdf must be at least 1".to_string(),
             ));
         }
+        if self.max_channels == 0 {
+            return Err(HubError::Config(
+                "max_channels must be at least 1".to_string(),
+            ));
+        }
+        if self.pre_auth_timeout_secs == 0 {
+            return Err(HubError::Config(
+                "pre_auth_timeout_secs must be at least 1 second".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -519,6 +543,12 @@ impl HubConfig {
             if let Some(v) = f.require_channel_password {
                 cfg.require_channel_password = v;
             }
+            if let Some(v) = f.max_channels {
+                cfg.max_channels = v;
+            }
+            if let Some(v) = f.pre_auth_timeout_secs {
+                cfg.pre_auth_timeout_secs = v;
+            }
         }
 
         if let Some(v) = overrides.bind_ip {
@@ -599,6 +629,12 @@ impl HubConfig {
         }
         if let Some(v) = overrides.require_channel_password {
             cfg.require_channel_password = v;
+        }
+        if let Some(v) = overrides.max_channels {
+            cfg.max_channels = v;
+        }
+        if let Some(v) = overrides.pre_auth_timeout_secs {
+            cfg.pre_auth_timeout_secs = v;
         }
 
         if local_open {
