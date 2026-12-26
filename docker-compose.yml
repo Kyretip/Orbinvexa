@@ -1,0 +1,37 @@
+services:
+  orbinvexa-hub:
+    build: .
+    # To pull a prebuilt release image instead of building locally, uncomment:
+    # image: ghcr.io/<owner>/orbinvexa-hub:v0.2
+    container_name: orbinvexa-hub
+    ports:
+      - "${ORBINVEXA_BIND_PORT:-4433}:4433/udp"
+    volumes:
+      - ./orbin.yaml:/etc/orbinvexa/orbin.yaml:ro
+      - orbinvexa_certs:/var/lib/orbinvexa/certs
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ORBINVEXA_CONFIG: /etc/orbinvexa/orbin.yaml
+      ORBINVEXA_TLS_CERT_PATH: /var/lib/orbinvexa/certs/hub-cert.pem
+      ORBINVEXA_TLS_KEY_PATH: /var/lib/orbinvexa/certs/hub-key.pem
+      ORBINVEXA_REQUIRE_HOST_AUTH: ${ORBINVEXA_REQUIRE_HOST_AUTH:-true}
+      ORBINVEXA_REQUIRE_HUB_AUTH: ${ORBINVEXA_REQUIRE_HUB_AUTH:-true}
+      # Inject a strong 12+ character password via `.env` (never commit `.env` to git).
+      # Optional: also define ORBINVEXA_HOST_MASTER_TOKEN in `.env` (auto-generated if omitted).
+      ORBINVEXA_HUB_PASSWORD: ${ORBINVEXA_HUB_PASSWORD:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  orbinvexa_certs:

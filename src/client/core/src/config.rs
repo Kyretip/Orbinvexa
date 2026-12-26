@@ -79,10 +79,25 @@ impl Drop for ClientFileConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TopLevelHubField {
+    Address(String),
+    Section(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TopLevelNodeField {
+    Target(String),
+    Section(ClientFileConfig),
+}
+
+#[derive(Default, Deserialize)]
 struct UnifiedYamlClientWrapper {
+    pub hub: Option<TopLevelHubField>,
     pub client: Option<ClientFileConfig>,
-    pub node: Option<ClientFileConfig>,
+    pub node: Option<TopLevelNodeField>,
     #[serde(flatten)]
     pub flat: ClientFileConfig,
 }
@@ -121,11 +136,17 @@ impl ClientFileConfig {
         })?;
 
         let mut merged = wrapper.flat;
+        if let Some(TopLevelHubField::Address(addr)) = wrapper.hub {
+            merged.hub = Some(addr);
+        }
+        if let Some(TopLevelNodeField::Target(target)) = wrapper.node.as_ref() {
+            merged.node = Some(target.clone());
+        }
         if let Some(client_sec) = wrapper.client {
             merged.overlay(client_sec);
         }
         if section == ClientConfigSection::Node
-            && let Some(node_sec) = wrapper.node
+            && let Some(TopLevelNodeField::Section(node_sec)) = wrapper.node
         {
             merged.overlay(node_sec);
         }
