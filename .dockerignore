@@ -1,6 +1,7 @@
-# Git & internal workspace metadata
+# Hidden dotfiles & internal metadata (excludes .git, .env*, and nested dot-directories)
+.*
+**/.*
 .git
-.gitignore
 rules
 
 # Docs & test suites (not needed to build orbinvexa-hub)
