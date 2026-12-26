@@ -337,20 +337,52 @@ fn ed25519_identity_sign_verify_sas_password_strength_and_hardening() {
     );
     assert!(format!("{ctrl:?}").contains("[REDACTED]"));
 
-    // Connection SAS: XXXX-XXXX-XXXX format, deterministic across sides, distinct across identities
-    let sas_a = derive_connection_sas("ch_alpha", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
-    let sas_b = derive_connection_sas("ch_alpha", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
+    // Connection SAS (ORBX-07): 64-bit XXXX-XXXX-XXXX-XXXX format, bound to hub_pin_bytes,
+    // deterministic across sides, distinct across identities/channels/hubs
+    let pin_a = [0x11u8; 32];
+    let pin_b = [0x22u8; 32];
+    let sas_a = derive_connection_sas(
+        "ch_alpha",
+        &pin_a,
+        ctrl.public_key().as_bytes(),
+        node.public_key().as_bytes(),
+    );
+    let sas_b = derive_connection_sas(
+        "ch_alpha",
+        &pin_a,
+        ctrl.public_key().as_bytes(),
+        node.public_key().as_bytes(),
+    );
+    let sas_other_pin = derive_connection_sas(
+        "ch_alpha",
+        &pin_b,
+        ctrl.public_key().as_bytes(),
+        node.public_key().as_bytes(),
+    );
     let sas_other_node = derive_connection_sas(
         "ch_alpha",
+        &pin_a,
         ctrl.public_key().as_bytes(),
         other_node.public_key().as_bytes(),
     );
-    let sas_other_ch = derive_connection_sas("ch_beta", ctrl.public_key().as_bytes(), node.public_key().as_bytes());
+    let sas_other_ch = derive_connection_sas(
+        "ch_beta",
+        &pin_a,
+        ctrl.public_key().as_bytes(),
+        node.public_key().as_bytes(),
+    );
 
     assert_eq!(sas_a, sas_b);
-    assert_eq!(sas_a.len(), 14);
+    assert_eq!(sas_a.len(), 19);
     assert_eq!(&sas_a[4..5], "-");
     assert_eq!(&sas_a[9..10], "-");
+    assert_eq!(&sas_a[14..15], "-");
+    assert!(
+        sas_a
+            .split('-')
+            .all(|seg| seg.len() == 4 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    assert_ne!(sas_a, sas_other_pin);
     assert_ne!(sas_a, sas_other_node);
     assert_ne!(sas_a, sas_other_ch);
 
@@ -363,4 +395,65 @@ fn ed25519_identity_sign_verify_sas_password_strength_and_hardening() {
     let gen_pw = generate_strong_password();
     assert!(gen_pw.len() >= 22);
     assert!(validate_password_strength(&gen_pw).is_ok());
+}
+
+#[test]
+fn orbx01_channel_hkdf_separation_enforces_raw_strength_and_binds_psk_to_ratchet() {
+    use crate::{derive_channel_secrets, MIN_PASSWORD_LEN};
+
+    let hub_pin = [0x5Au8; 32];
+    let other_pin = [0xA5u8; 32];
+
+    // Weak raw password (< 12 chars) is rejected BEFORE HKDF expansion.
+    assert!(matches!(
+        derive_channel_secrets("short11char", &hub_pin),
+        Err(CryptoError::WeakPassword {
+            min_len: MIN_PASSWORD_LEN
+        })
+    ));
+
+    let raw_pw = "Orbinvexa-Strong-Channel-Pass#2026";
+    let mat_a = derive_channel_secrets(raw_pw, &hub_pin).expect("derive channel secrets");
+    let mat_a2 = derive_channel_secrets(raw_pw, &hub_pin).expect("deterministic derive");
+    let mat_b = derive_channel_secrets(raw_pw, &other_pin).expect("derive other pin");
+
+    // Hub join secret differs from raw password, is 64-char hex, and is distinct from e2e_psk.
+    assert_ne!(mat_a.hub_join_secret.as_str(), raw_pw);
+    assert_eq!(mat_a.hub_join_secret.len(), 64);
+    assert_eq!(mat_a.hub_join_secret.as_str(), mat_a2.hub_join_secret.as_str());
+    assert_eq!(mat_a.e2e_psk.as_ref(), mat_a2.e2e_psk.as_ref());
+    assert_ne!(mat_a.hub_join_secret.as_str(), mat_b.hub_join_secret.as_str());
+    assert_ne!(mat_a.e2e_psk.as_ref(), mat_b.e2e_psk.as_ref());
+    assert!(format!("{mat_a:?}").contains("[REDACTED]"));
+
+    // Double Ratchet initialized with matching e2e_psk decrypts cleanly; mismatched/missing PSK fails.
+    let init_eph = DhKeyPair::generate();
+    let resp_kp = DhKeyPair::generate();
+    let init_ss = init_eph
+        .diffie_hellman(&resp_kp.public_key())
+        .expect("init dh");
+    let resp_ss = resp_kp
+        .diffie_hellman(&init_eph.public_key())
+        .expect("resp dh");
+    let resp_ss_bad = SecretKeyBytes::new(*resp_ss.as_bytes());
+    let resp_kp_bad = DhKeyPair::generate();
+
+    let mut alice = RatchetSession::init_initiator_with_psk(
+        init_ss,
+        resp_kp.public_key(),
+        Some(&*mat_a.e2e_psk),
+    )
+    .expect("alice psk");
+    let mut bob = RatchetSession::init_responder_with_psk(
+        resp_ss,
+        resp_kp,
+        Some(&*mat_a.e2e_psk),
+    )
+    .expect("bob psk");
+    let mut rogue = RatchetSession::init_responder_with_psk(resp_ss_bad, resp_kp_bad, None)
+        .expect("rogue no psk");
+
+    let enc = alice.encrypt(b"secret-exec", b"ad").expect("enc");
+    assert_eq!(bob.decrypt(&enc, b"ad").expect("bob dec").as_slice(), b"secret-exec");
+    assert!(rogue.decrypt(&enc, b"ad").is_err());
 }

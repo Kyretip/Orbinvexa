@@ -513,7 +513,7 @@ fn spawn_simulated_node(
         let mut client = OrbinvexaClient::with_transport(Arc::clone(&transport) as _);
         client.set_local_nickname(Some(name_owned.clone()));
         client.negotiate_capabilities(true).await.expect("caps");
-        client
+        let handle = client
             .join_channel(
                 decoded.channel_id.clone(),
                 decoded.channel_password.clone(),
@@ -525,6 +525,8 @@ fn spawn_simulated_node(
         let ctx = Arc::new(HandshakeContext {
             channel_id: decoded.channel_id.clone(),
             hub_pin_bytes,
+            self_peer_id: handle.self_peer_id,
+            e2e_psk: handle.e2e_psk.clone(),
         });
 
         while let Ok(Some(incoming)) = transport.accept_relay_stream().await {
@@ -1017,7 +1019,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
         DaemonStartConfig {
             endpoint,
             channel_mode: DaemonChannelMode::Create {
-                password: Some(Zeroizing::new("chan-pw-77".to_string())),
+                password: Some(Zeroizing::new("chan-pw-77-strong".to_string())),
                 max_peers: 8,
                 chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
                 requested_ttl_secs: None,
@@ -1088,9 +1090,10 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
                 .sas
                 .as_deref()
                 .expect("authenticated Node must report Connection SAS in daemon status");
-            assert_eq!(sas.len(), 14);
+            assert_eq!(sas.len(), 19);
             assert_eq!(&sas[4..5], "-");
             assert_eq!(&sas[9..10], "-");
+            assert_eq!(&sas[14..15], "-");
         }
         other => panic!("expected Status, got {other:?}"),
     }
@@ -1174,6 +1177,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             remote_path: push_dst.to_string_lossy().into_owned(),
             chunk_size: Some(65_536),
             no_compress: false,
+            max_transfer_bytes: None,
         },
     )
     .await
@@ -1196,6 +1200,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             remote_path: push_dst.to_string_lossy().into_owned(),
             local_path: pull_dst.clone(),
             no_compress: false,
+            max_transfer_bytes: None,
         },
     )
     .await
@@ -1580,6 +1585,7 @@ async fn lz4_incompressible_high_entropy_file_triggers_adaptive_skip() {
         TransferOptions {
             chunk_size: 64 * 1024,
             allow_compression: true,
+            ..TransferOptions::default()
         },
     )
     .await
@@ -1691,6 +1697,7 @@ async fn lz4_disabled_for_small_files_under_64kib_and_no_compress_flag() {
         TransferOptions {
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             allow_compression: false,
+            ..TransferOptions::default()
         },
     )
     .await
@@ -1721,6 +1728,7 @@ async fn lz4_disabled_for_small_files_under_64kib_and_no_compress_flag() {
         TransferOptions {
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             allow_compression: false,
+            ..TransferOptions::default()
         },
     )
     .await
@@ -1776,6 +1784,7 @@ async fn lz4_resumable_transfer_with_offset_preserves_integrity() {
         TransferOptions {
             chunk_size: 64 * 1024,
             allow_compression: true,
+            ..TransferOptions::default()
         },
     )
     .await
@@ -1997,17 +2006,26 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
     let decoded = InviteKey::decode(&v2_raw).expect("decode v2");
     let expected_ctrl_pk =
         IdentityPublicKey::new(decoded.controller_public_key.expect("v2 pubkey"));
-    let ctx = HandshakeContext {
+    let hub_pin = resolve_hub_pin_bytes(
+        &TlsPinMode::Sha256Fingerprint(decoded.pin.clone()),
+        None,
+    );
+    let ctx_ctrl = HandshakeContext {
         channel_id: decoded.channel_id.clone(),
-        hub_pin_bytes: resolve_hub_pin_bytes(
-            &TlsPinMode::Sha256Fingerprint(decoded.pin.clone()),
-            None,
-        ),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(1),
+        e2e_psk: None,
+    };
+    let ctx_node = HandshakeContext {
+        channel_id: decoded.channel_id.clone(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(2),
+        e2e_psk: None,
     };
 
-    // 1. Legitimate Controller succeeds and both sides derive the EXACT same XXXX-XXXX-XXXX SAS!
+    // 1. Legitimate Controller succeeds and both sides derive the EXACT same 64-bit SAS!
     let (ctrl_s, node_s) = duplex_pair();
-    let ctx_n = ctx.clone();
+    let ctx_n = ctx_node.clone();
     let node_id_clone = node_identity.clone();
     let node_ok = tokio::spawn(async move {
         let mut sess = E2eStreamSession::accept_responder_authenticated(
@@ -2039,7 +2057,7 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
         PeerId::new(2),
         StreamType::Command,
         ctrl_s,
-        &ctx,
+        &ctx_ctrl,
         &legit_controller,
         None,
     )
@@ -2061,11 +2079,11 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
     let node_sas = node_ok.await.expect("node ok");
     let ctrl_sas = ctrl_sess.connection_sas().expect("ctrl sas");
     assert_eq!(ctrl_sas, node_sas);
-    assert_eq!(ctrl_sas.len(), 14);
+    assert_eq!(ctrl_sas.len(), 19);
 
     // 2. Stolen v2 `orbx_` used with attacker's own Ed25519 key -> Node rejects immediately!
     let (atk_s, node_s2) = duplex_pair();
-    let ctx_n2 = ctx.clone();
+    let ctx_n2 = ctx_node.clone();
     let node_id_clone2 = node_identity.clone();
     let node_reject_atk = tokio::spawn(async move {
         E2eStreamSession::accept_responder_authenticated(
@@ -2078,11 +2096,13 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
         )
         .await
     });
+    let mut ctx_atk = ctx_ctrl.clone();
+    ctx_atk.self_peer_id = PeerId::new(9);
     let atk_res = E2eStreamSession::connect_initiator_authenticated(
         PeerId::new(2),
         StreamType::Command,
         atk_s,
-        &ctx,
+        &ctx_atk,
         &stolen_orbx_attacker,
         None,
     )
@@ -2095,7 +2115,7 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
 
     // 3. Unsigned legacy HandshakeInit sent to pinned Node -> Node rejects immediately!
     let (leg_s, node_s3) = duplex_pair();
-    let ctx_n3 = ctx.clone();
+    let ctx_n3 = ctx_node.clone();
     let node_id_clone3 = node_identity.clone();
     let node_reject_legacy = tokio::spawn(async move {
         E2eStreamSession::accept_responder_authenticated(
@@ -2127,16 +2147,24 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
     let ctrl_id = IdentityKeyPair::generate();
     let node_id = IdentityKeyPair::generate();
     let rogue_node_id = IdentityKeyPair::generate();
-    let ctx = HandshakeContext {
+    let ctx_ctrl = HandshakeContext {
         channel_id: "ch_mitm_test".to_string(),
         hub_pin_bytes: [0xAB; 32],
+        self_peer_id: PeerId::new(1),
+        e2e_psk: None,
+    };
+    let ctx_node = HandshakeContext {
+        channel_id: "ch_mitm_test".to_string(),
+        hub_pin_bytes: [0xAB; 32],
+        self_peer_id: PeerId::new(2),
+        e2e_psk: None,
     };
 
     // 1. Active MITM modifies `ephemeral_public_key` inside HandshakeInitV2 -> signature breaks!
     let (ctrl_stream, mut mitm_from_ctrl) = duplex_pair();
     let (mut mitm_to_node, node_stream) = duplex_pair();
 
-    let ctx_node = ctx.clone();
+    let ctx_n1 = ctx_node.clone();
     let expected_ctrl_pk = ctrl_id.public_key();
     let node_id_a = node_id.clone();
     let node_task = tokio::spawn(async move {
@@ -2144,7 +2172,7 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
             PeerId::new(1),
             StreamType::Command,
             node_stream,
-            &ctx_node,
+            &ctx_n1,
             &node_id_a,
             expected_ctrl_pk,
         )
@@ -2184,7 +2212,7 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
         PeerId::new(2),
         StreamType::Command,
         ctrl_stream,
-        &ctx,
+        &ctx_ctrl,
         &ctrl_id,
         None,
     )
@@ -2196,7 +2224,7 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
 
     // 2. Controller Node-key pinning: if same PeerId later presents a DIFFERENT Node Ed25519 key -> MITM alert!
     let (c2, n2) = duplex_pair();
-    let ctx_n2 = ctx.clone();
+    let ctx_n2 = ctx_node.clone();
     let rogue_clone = rogue_node_id.clone();
     let rogue_task = tokio::spawn(async move {
         let _ = E2eStreamSession::accept_responder_authenticated(
@@ -2213,7 +2241,7 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
         PeerId::new(2),
         StreamType::Command,
         c2,
-        &ctx,
+        &ctx_ctrl,
         &ctrl_id,
         Some(node_id.public_key()), // pinned to honest node_id!
     )
@@ -2225,12 +2253,14 @@ async fn malicious_hub_active_mitm_breaks_signature_and_node_key_pinning() {
 
     // 3. SAS comparison: honest pair matches; rogue node produces distinct SAS!
     let sas_honest = derive_connection_sas(
-        &ctx.channel_id,
+        &ctx_ctrl.channel_id,
+        &ctx_ctrl.hub_pin_bytes,
         ctrl_id.public_key().as_bytes(),
         node_id.public_key().as_bytes(),
     );
     let sas_rogue = derive_connection_sas(
-        &ctx.channel_id,
+        &ctx_ctrl.channel_id,
+        &ctx_ctrl.hub_pin_bytes,
         ctrl_id.public_key().as_bytes(),
         rogue_node_id.public_key().as_bytes(),
     );
@@ -2410,5 +2440,886 @@ async fn ephemeral_identity_zero_disk_footprint_purge_and_daemon_down_leave_vs_c
     );
     assert_eq!(hub_b.channels.lock().expect("ch").len(), 1);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Faz 13B Security Hardening Tests (ORBX-01, ORBX-02, ORBX-07, ORBX-08, ORBX-09)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn orbx01_hkdf_e2e_psk_rejects_rogue_node_and_blocks_daemon_nickname_shadowing() {
+    use crate::identity_store::resolve_hub_pin_bytes;
+    use crate::session::HandshakeContext;
+    use crypto::{IdentityKeyPair, IdentityPublicKey, derive_channel_secrets};
+
+    let dir = temp_test_dir("orbx01_psk_shadow");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    let raw_pw = "Orbinvexa-TopSecret-Channel#2026";
+    let hub_pin = resolve_hub_pin_bytes(
+        &TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        Some(TEST_HUB_CERT_SHA256),
+    );
+    let expected_secrets = derive_channel_secrets(raw_pw, &hub_pin).expect("derive secrets");
+
+    // 1. Start daemon with raw password -> Hub MUST receive one-way hub_join_secret (NOT raw password).
+    let ctrl_id = Arc::new(IdentityKeyPair::generate());
+    let daemon_transport = hub.connect_peer(true);
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        None,
+    )
+    .with_controller_identity(Arc::clone(&ctrl_id));
+
+    let daemon = start_daemon_with_transport(
+        daemon_transport,
+        DaemonStartConfig {
+            endpoint,
+            channel_mode: DaemonChannelMode::Create {
+                password: Some(Zeroizing::new(raw_pw.to_string())),
+                max_peers: 8,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let report = daemon.status_report().await;
+    {
+        let ch_map = hub.channels.lock().expect("ch lock");
+        let ch_slot = ch_map.get(&report.channel_id).expect("channel exists");
+        assert_ne!(
+            ch_slot.password.as_deref(),
+            Some(raw_pw),
+            "Hub MUST NEVER see the raw channel password"
+        );
+        assert_eq!(
+            ch_slot.password.as_deref(),
+            Some(expected_secrets.hub_join_secret.as_str()),
+            "Hub MUST receive domain-separated HKDF hub_join_secret"
+        );
+    }
+
+    // 2. Direct handshake test: Rogue Node (injected by malicious Hub without e2e_psk) MUST be
+    //    rejected by Controller during HandshakeAckV2 verification BEFORE any plaintext ExecRequest!
+    let honest_node_id = IdentityKeyPair::generate();
+    let rogue_node_id = IdentityKeyPair::generate();
+    let ctx_ctrl = HandshakeContext {
+        channel_id: report.channel_id.clone(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(1),
+        e2e_psk: Some(expected_secrets.e2e_psk.clone()),
+    };
+    let ctx_rogue_no_psk = HandshakeContext {
+        channel_id: report.channel_id.clone(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(2),
+        e2e_psk: None, // Malicious Hub does NOT possess e2e_psk!
+    };
+    let (ctrl_s, rogue_s) = duplex_pair();
+    let ctrl_pk = ctrl_id.public_key();
+    let rogue_clone = rogue_node_id.clone();
+    let rogue_task = tokio::spawn(async move {
+        E2eStreamSession::accept_responder_authenticated(
+            PeerId::new(1),
+            StreamType::Command,
+            rogue_s,
+            &ctx_rogue_no_psk,
+            &rogue_clone,
+            ctrl_pk,
+        )
+        .await
+    });
+    let ctrl_err = E2eStreamSession::connect_initiator_authenticated(
+        PeerId::new(2),
+        StreamType::Command,
+        ctrl_s,
+        &ctx_ctrl,
+        &ctrl_id,
+        None,
+    )
+    .await
+    .err()
+    .expect("Controller MUST reject rogue Node lacking e2e_psk during handshake");
+    assert!(
+        matches!(
+            ctrl_err,
+            ClientError::Remote {
+                code: ErrorCode::AuthFailed,
+                ..
+            } | ClientError::Crypto(_)
+        ),
+        "unexpected error for rogue node without e2e_psk: {ctrl_err:?}"
+    );
+    assert!(rogue_task.await.expect("rogue task").is_err());
+
+    // 2b. Even if rogue Node ignores HandshakeInitV2 sig verification and replies with a forged
+    //     HandshakeAckV2 signed with its own key (still lacking e2e_psk), Controller MUST reject it!
+    let (ctrl_s2, mut rogue_raw) = duplex_pair();
+    let ch_id_for_rogue = report.channel_id.clone();
+    let rogue_forge_task = tokio::spawn(async move {
+        use crate::adapters::framing::{read_handshake_frame, write_handshake_frame};
+        use crypto::{DhKeyPair, HANDSHAKE_ACK_V2_DOMAIN, build_handshake_ack_v2_transcript};
+
+        let init = read_handshake_frame(&mut rogue_raw.recv)
+            .await
+            .expect("read init")
+            .expect("some init");
+        let (init_eph, ctrl_pk_bytes) = match init {
+            E2eMsg::HandshakeInitV2 {
+                ephemeral_public_key,
+                controller_public_key,
+                ..
+            } => (ephemeral_public_key, controller_public_key),
+            other => panic!("expected HandshakeInitV2, got {other:?}"),
+        };
+        let fake_eph = DhKeyPair::generate();
+        let fake_eph_bytes = *fake_eph.public_key().as_bytes();
+        let forged_ack_transcript = build_handshake_ack_v2_transcript(
+            &ch_id_for_rogue,
+            &hub_pin,
+            1,
+            2,
+            StreamType::Command.as_u8(),
+            &init_eph,
+            &fake_eph_bytes,
+            &ctrl_pk_bytes,
+            None, // Rogue Node does NOT know e2e_psk!
+        );
+        let sig = rogue_node_id.sign(HANDSHAKE_ACK_V2_DOMAIN, &forged_ack_transcript);
+        write_handshake_frame(
+            &mut rogue_raw.send,
+            &E2eMsg::HandshakeAckV2 {
+                ephemeral_public_key: fake_eph_bytes,
+                node_public_key: *rogue_node_id.public_key().as_bytes(),
+                signature: sig,
+            },
+        )
+        .await
+        .expect("send forged ack");
+    });
+    let forge_err = E2eStreamSession::connect_initiator_authenticated(
+        PeerId::new(2),
+        StreamType::Command,
+        ctrl_s2,
+        &ctx_ctrl,
+        &ctrl_id,
+        None,
+    )
+    .await
+    .err()
+    .expect("Controller MUST reject HandshakeAckV2 signed without e2e_psk");
+    assert_eq!(forge_err.error_code(), ErrorCode::CryptoError);
+    rogue_forge_task.await.expect("rogue forge task");
+
+    // 3. Daemon nickname anti-shadowing:
+    //    Honest Node verifies as "prod-db", disconnects (`PeerDisconnected`), then a DIFFERENT Node
+    //    Ed25519 key joins claiming "prod-db" -> Daemon MUST reject with PolicyViolation!
+    let invite_raw = report.invite_key.clone().expect("invite key");
+    let daemon_task = tokio::spawn(async move { daemon.serve().await.expect("serve") });
+    let state = read_state_file(&state_path).expect("read state");
+
+    let honest_transport = hub.connect_peer(false);
+    let honest_transport_close = Arc::clone(&honest_transport);
+    let invite_a = invite_raw.clone();
+    let honest_id_arc = Arc::new(honest_node_id);
+    let honest_task = tokio::spawn(async move {
+        let decoded = InviteKey::decode(&invite_a).expect("decode");
+        let expected_ctrl = IdentityPublicKey::new(decoded.controller_public_key.expect("pk"));
+        let mut c = OrbinvexaClient::with_transport(Arc::clone(&honest_transport) as _);
+        c.negotiate_capabilities(true).await.expect("caps");
+        let h = c
+            .join_channel(
+                decoded.channel_id.clone(),
+                decoded.channel_password.clone(),
+                PeerRole::Node,
+            )
+            .await
+            .expect("join honest");
+        let ctx = Arc::new(HandshakeContext {
+            channel_id: h.channel_id.clone(),
+            hub_pin_bytes: hub_pin,
+            self_peer_id: h.self_peer_id,
+            e2e_psk: h.e2e_psk.clone(),
+        });
+        while let Ok(Some(inc)) = honest_transport.accept_relay_stream().await {
+            let ctx_r = Arc::clone(&ctx);
+            let id_r = Arc::clone(&honest_id_arc);
+            tokio::spawn(async move {
+                if let Ok(mut s) = E2eStreamSession::accept_responder_authenticated(
+                    inc.source_peer_id,
+                    inc.stream_type,
+                    inc.stream,
+                    &ctx_r,
+                    &id_r,
+                    expected_ctrl,
+                )
+                .await
+                {
+                    while let Ok(Some(msg)) = s.recv_msg().await {
+                        let rep = match msg {
+                            E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
+                                nickname: "prod-db".to_string(),
+                            },
+                            E2eMsg::ExecRequest { id, .. } => E2eMsg::ExecResponse {
+                                id,
+                                stdout: "honest-prod-db".to_string(),
+                                stderr: String::new(),
+                                exit_code: 0,
+                                duration_ms: 1,
+                            },
+                            _ => break,
+                        };
+                        if s.send_msg(&rep).await.is_err() {
+                            break;
+                        }
+                    }
+                    s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Confirm honest "prod-db" succeeds and gets pinned in verified_nicknames.
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("prod-db".to_string()),
+            wait_secs: 5,
+            shell: ShellType::Bash,
+            command: "whoami".to_string(),
+        },
+    )
+    .await
+    .expect("exec honest")
+    {
+        IpcResponse::Exec(res) => assert_eq!(res.stdout, "honest-prod-db"),
+        other => panic!("expected honest Exec, got {other:?}"),
+    }
+
+    // Disconnect honest node -> emits PeerDisconnected to daemon (verified_nicknames MUST persist!).
+    honest_transport_close.close();
+    honest_task.abort();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Now a DIFFERENT Node key joins with the same nickname "prod-db" (shadowing attempt!).
+    let shadow_node_task =
+        spawn_simulated_node(Arc::clone(&hub), &invite_raw, "prod-db", dir.clone());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("prod-db".to_string()),
+            wait_secs: 2,
+            shell: ShellType::Bash,
+            command: "whoami".to_string(),
+        },
+    )
+    .await
+    .expect("exec shadow check")
+    {
+        IpcResponse::Error { code, msg } => {
+            assert_eq!(
+                code,
+                ErrorCode::PolicyViolation,
+                "shadowing verified nickname with different pubkey MUST fail with PolicyViolation, got: {msg}"
+            );
+            assert!(msg.contains("shadowing"));
+        }
+        other => panic!("expected PolicyViolation on nickname shadowing, got {other:?}"),
+    }
+
+    shadow_node_task.abort();
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    daemon_task.await.expect("daemon done");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orbx02_stream_misrouting_rejected_and_hub_visible_enforces_e2e_profile() {
+    use crate::session::HandshakeContext;
+    use crypto::{IdentityKeyPair, IdentityPublicKey};
+
+    let ctrl_id = IdentityKeyPair::generate();
+    let node_a_id = IdentityKeyPair::generate();
+    let hub_pin = [0x33u8; 32];
+
+    // 1. Stream misrouting: Controller signs HandshakeInitV2 targeting Node B (peer_id=3),
+    //    but a malicious Hub forwards the stream to Node A (self_peer_id=2) -> Node A MUST reject!
+    let ctx_ctrl_for_b = HandshakeContext {
+        channel_id: "ch_route_guard".to_string(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(1),
+        e2e_psk: None,
+    };
+    let ctx_node_a = HandshakeContext {
+        channel_id: "ch_route_guard".to_string(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(2), // Node A's real ID != 3!
+        e2e_psk: None,
+    };
+
+    let (ctrl_s, node_a_s) = duplex_pair();
+    let ctrl_pk = ctrl_id.public_key();
+    let node_a_clone = node_a_id.clone();
+    let node_a_task = tokio::spawn(async move {
+        E2eStreamSession::accept_responder_authenticated(
+            PeerId::new(1),
+            StreamType::Command,
+            node_a_s,
+            &ctx_node_a,
+            &node_a_clone,
+            ctrl_pk,
+        )
+        .await
+    });
+    let ctrl_res = E2eStreamSession::connect_initiator_authenticated(
+        PeerId::new(3), // Intended for Node B (peer_id=3), misrouted to Node A (peer_id=2)!
+        StreamType::Command,
+        ctrl_s,
+        &ctx_ctrl_for_b,
+        &ctrl_id,
+        None,
+    )
+    .await;
+    assert!(ctrl_res.is_err(), "misrouted stream must fail on controller");
+    let node_a_err = node_a_task
+        .await
+        .expect("node_a task")
+        .err()
+        .expect("Node A MUST reject stream signed for target_peer_id=3");
+    assert_eq!(node_a_err.error_code(), ErrorCode::CryptoError);
+
+    // 2. Spoofed initiator_peer_id: Controller is peer_id=1, Hub lies and reports source_peer_id=99 -> rejected!
+    let (ctrl_s2, node_a_s2) = duplex_pair();
+    let ctx_node_a2 = HandshakeContext {
+        channel_id: "ch_route_guard".to_string(),
+        hub_pin_bytes: hub_pin,
+        self_peer_id: PeerId::new(2),
+        e2e_psk: None,
+    };
+    let node_a_task2 = tokio::spawn(async move {
+        E2eStreamSession::accept_responder_authenticated(
+            PeerId::new(99), // Spoofed source_peer_id!
+            StreamType::Command,
+            node_a_s2,
+            &ctx_node_a2,
+            &node_a_id,
+            ctrl_pk,
+        )
+        .await
+    });
+    let ctrl_res2 = E2eStreamSession::connect_initiator_authenticated(
+        PeerId::new(2),
+        StreamType::Command,
+        ctrl_s2,
+        &ctx_ctrl_for_b,
+        &ctrl_id,
+        None,
+    )
+    .await;
+    assert!(ctrl_res2.is_err());
+    assert_eq!(
+        node_a_task2
+            .await
+            .expect("node_a2 task")
+            .err()
+            .expect("Node A MUST reject spoofed initiator_peer_id")
+            .error_code(),
+        ErrorCode::CryptoError
+    );
+
+    // 3. HubVisible mode MUST NOT trust Hub's plaintext PeerJoined.nickname; E2E PeerProfile is authoritative.
+    let dir = temp_test_dir("orbx02_hub_visible_e2e");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::HubVisible);
+    let daemon_t = hub.connect_peer(true);
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        None,
+    )
+    .with_strict_blind(false); // explicit --allow-hub-visible
+
+    let daemon = start_daemon_with_transport(
+        daemon_t,
+        DaemonStartConfig {
+            endpoint,
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start hub_visible daemon");
+    let invite = daemon.status_report().await.invite_key.clone().expect("inv");
+    let daemon_task = tokio::spawn(async move { daemon.serve().await.expect("serve") });
+    let state = read_state_file(&state_path).expect("state");
+
+    // Node joins advertising Hub-visible nickname "hub-spoofed" to the Hub,
+    // while its authenticated E2E PeerProfile returns "real-e2e-name".
+    let decoded = InviteKey::decode(&invite).expect("decode");
+    let expected_ctrl = IdentityPublicKey::new(decoded.controller_public_key.expect("pk"));
+    let node_t = hub.connect_peer(false);
+    let node_id = Arc::new(IdentityKeyPair::generate());
+    let pin_bytes = crate::identity_store::resolve_hub_pin_bytes(
+        &TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        Some(TEST_HUB_CERT_SHA256),
+    );
+    let node_task = tokio::spawn(async move {
+        let mut c = OrbinvexaClient::with_transport(Arc::clone(&node_t) as _);
+        c.set_local_nickname(Some("hub-spoofed".to_string()));
+        c.negotiate_capabilities(false).await.expect("caps");
+        let h = c
+            .join_channel(decoded.channel_id.clone(), None, PeerRole::Node)
+            .await
+            .expect("join");
+        let ctx = Arc::new(HandshakeContext {
+            channel_id: h.channel_id,
+            hub_pin_bytes: pin_bytes,
+            self_peer_id: h.self_peer_id,
+            e2e_psk: None,
+        });
+        while let Ok(Some(inc)) = node_t.accept_relay_stream().await {
+            let ctx_r = Arc::clone(&ctx);
+            let id_r = Arc::clone(&node_id);
+            tokio::spawn(async move {
+                if let Ok(mut s) = E2eStreamSession::accept_responder_authenticated(
+                    inc.source_peer_id,
+                    inc.stream_type,
+                    inc.stream,
+                    &ctx_r,
+                    &id_r,
+                    expected_ctrl,
+                )
+                .await
+                {
+                    while let Ok(Some(msg)) = s.recv_msg().await {
+                        let rep = match msg {
+                            E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
+                                nickname: "real-e2e-name".to_string(),
+                            },
+                            E2eMsg::ExecRequest { id, .. } => E2eMsg::ExecResponse {
+                                id,
+                                stdout: "e2e-verified-ok".to_string(),
+                                stderr: String::new(),
+                                exit_code: 0,
+                                duration_ms: 1,
+                            },
+                            _ => break,
+                        };
+                        if s.send_msg(&rep).await.is_err() {
+                            break;
+                        }
+                    }
+                    s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Targeting the E2E-verified nickname succeeds; targeting the Hub-spoofed nickname MUST fail!
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("real-e2e-name".to_string()),
+            wait_secs: 3,
+            shell: ShellType::Bash,
+            command: "id".to_string(),
+        },
+    )
+    .await
+    .expect("exec real")
+    {
+        IpcResponse::Exec(res) => assert_eq!(res.stdout, "e2e-verified-ok"),
+        other => panic!("expected E2E-verified Exec, got {other:?}"),
+    }
+
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("hub-spoofed".to_string()),
+            wait_secs: 1,
+            shell: ShellType::Bash,
+            command: "id".to_string(),
+        },
+    )
+    .await
+    .expect("exec spoofed")
+    {
+        IpcResponse::Error { code, .. } => assert_eq!(code, ErrorCode::PeerNotFound),
+        other => panic!("Hub-spoofed nickname must NOT resolve, got {other:?}"),
+    }
+
+    node_task.abort();
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    daemon_task.await.expect("daemon done");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orbx07_canonical_tls_pin_bytes_and_stable_64bit_sas_across_streams() {
+    use crate::identity_store::resolve_hub_pin_bytes;
+    use crate::session::HandshakeContext;
+    use crypto::IdentityKeyPair;
+
+    // 1. Regardless of --pin-sha256, --pin-blake3, or --insecure, resolve_hub_pin_bytes MUST
+    //    return the exact same canonical SHA-256 bytes of the connected leaf certificate!
+    let fake_blake3_hex = "9999999999999999999999999999999999999999999999999999999999999999";
+    let pin_via_sha256 = resolve_hub_pin_bytes(
+        &TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        Some(TEST_HUB_CERT_SHA256),
+    );
+    let pin_via_blake3 = resolve_hub_pin_bytes(
+        &TlsPinMode::Blake3Fingerprint(fake_blake3_hex.to_string()),
+        Some(TEST_HUB_CERT_SHA256),
+    );
+    let pin_via_insecure = resolve_hub_pin_bytes(
+        &TlsPinMode::InsecureSkipVerify,
+        Some(TEST_HUB_CERT_SHA256),
+    );
+    assert_eq!(pin_via_sha256, pin_via_blake3);
+    assert_eq!(pin_via_sha256, pin_via_insecure);
+    assert_ne!(pin_via_sha256, [0u8; 32]);
+
+    // 2. Two separate streams with different ephemeral X25519 keys MUST produce the EXACT SAME
+    //    64-bit XXXX-XXXX-XXXX-XXXX SAS, while a different hub_pin_bytes produces a different SAS.
+    let ctrl_id = IdentityKeyPair::generate();
+    let node_id = IdentityKeyPair::generate();
+    let ctrl_pk = ctrl_id.public_key();
+
+    let run_hs = |hub_pin: [u8; 32]| {
+        let c_id = ctrl_id.clone();
+        let n_id = node_id.clone();
+        async move {
+            let ctx_c = HandshakeContext {
+                channel_id: "ch_sas64".to_string(),
+                hub_pin_bytes: hub_pin,
+                self_peer_id: PeerId::new(1),
+                e2e_psk: None,
+            };
+            let ctx_n = HandshakeContext {
+                channel_id: "ch_sas64".to_string(),
+                hub_pin_bytes: hub_pin,
+                self_peer_id: PeerId::new(2),
+                e2e_psk: None,
+            };
+            let (cs, ns) = duplex_pair();
+            let nt = tokio::spawn(async move {
+                E2eStreamSession::accept_responder_authenticated(
+                    PeerId::new(1),
+                    StreamType::Command,
+                    ns,
+                    &ctx_n,
+                    &n_id,
+                    ctrl_pk,
+                )
+                .await
+                .expect("accept")
+                .connection_sas()
+                .expect("node sas")
+                .to_string()
+            });
+            let c_sess = E2eStreamSession::connect_initiator_authenticated(
+                PeerId::new(2),
+                StreamType::Command,
+                cs,
+                &ctx_c,
+                &c_id,
+                None,
+            )
+            .await
+            .expect("connect");
+            let c_sas = c_sess.connection_sas().expect("ctrl sas").to_string();
+            let n_sas = nt.await.expect("nt");
+            assert_eq!(c_sas, n_sas);
+            c_sas
+        }
+    };
+
+    let sas_stream_1 = run_hs(pin_via_sha256).await;
+    let sas_stream_2 = run_hs(pin_via_blake3).await;
+    let sas_other_hub = run_hs([0x77u8; 32]).await;
+
+    assert_eq!(sas_stream_1, sas_stream_2, "SAS must remain constant across streams in a session");
+    assert_eq!(sas_stream_1.len(), 19);
+    assert_eq!(sas_stream_1.split('-').count(), 4);
+    assert!(
+        sas_stream_1
+            .split('-')
+            .all(|seg| seg.len() == 4 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    assert_ne!(sas_stream_1, sas_other_hub, "SAS must bind canonical hub_pin_bytes");
+}
+
+#[tokio::test]
+async fn orbx08_transfer_size_cap_atomic_part_cleanup_and_root_dir_confinement() {
+    use crate::transfer::{
+        IncomingTransferPolicy, TransferOptions, handle_incoming_transfer_with_options,
+        pull_file_over_session_with_options, push_file_over_session_with_options,
+        resolve_confined_path,
+    };
+
+    let dir = temp_test_dir("orbx08_transfer_hardening");
+    let root_dir = dir.join("jail");
+    fs::create_dir_all(&root_dir).expect("mkdir jail");
+    let outside_file = dir.join("outside_secret.txt");
+    fs::write(&outside_file, b"TOP_SECRET").expect("write outside");
+
+    // 1. `--root-dir` confinement rejects `../` and absolute escapes with PolicyViolation!
+    let esc_rel = resolve_confined_path(Some(&root_dir), "../outside_secret.txt", false);
+    assert!(matches!(esc_rel, Err(ClientError::PolicyViolation(_))));
+    let esc_write = resolve_confined_path(Some(&root_dir), "../pwned.txt", true);
+    assert!(matches!(esc_write, Err(ClientError::PolicyViolation(_))));
+    let esc_abs = resolve_confined_path(
+        Some(&root_dir),
+        &outside_file.to_string_lossy(),
+        false,
+    );
+    assert!(matches!(esc_abs, Err(ClientError::PolicyViolation(_))));
+    let ok_new = resolve_confined_path(Some(&root_dir), "sub/allowed.bin", true)
+        .expect("path inside root_dir allowed");
+    assert!(ok_new.starts_with(fs::canonicalize(&root_dir).expect("canon")));
+
+    // 2. `max_transfer_bytes` cap rejects oversized PUSH before creating any file on disk!
+    let big_src = dir.join("too_big.bin");
+    fs::write(&big_src, vec![0x41u8; 8192]).expect("write big_src");
+    let rejected_dst = root_dir.join("should_not_exist.bin");
+
+    let (hs, ns) = duplex_pair();
+    let root_clone = root_dir.clone();
+    let nt = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns)
+            .await
+            .expect("accept");
+        handle_incoming_transfer_with_options(
+            &mut s,
+            IncomingTransferPolicy {
+                chunk_size: 4096,
+                max_transfer_bytes: 2048, // 2 KiB cap < 8 KiB file!
+                root_dir: Some(root_clone),
+            },
+        )
+        .await
+        .expect("handle transfer");
+    });
+    let mut h_sess = E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs)
+        .await
+        .expect("connect");
+    let push_err = push_file_over_session_with_options(
+        &mut h_sess,
+        &big_src,
+        "should_not_exist.bin".to_string(),
+        TransferOptions::default(),
+    )
+    .await
+    .err()
+    .expect("push exceeding max_transfer_bytes MUST be rejected");
+    assert_eq!(push_err.error_code(), ErrorCode::PayloadTooLarge);
+    nt.await.expect("nt");
+    assert!(!rejected_dst.exists(), "oversized file must not be written to disk");
+
+    // 3. Pull-side `max_transfer_bytes` cap also rejects before touching disk!
+    let pull_src = root_dir.join("pull_big.bin");
+    fs::write(&pull_src, vec![0x42u8; 4096]).expect("write pull_src");
+    let pull_dst = dir.join("pull_rejected.bin");
+    let (hs_p, ns_p) = duplex_pair();
+    let root_clone_p = root_dir.clone();
+    let nt_p = tokio::spawn(async move {
+        let mut s =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns_p)
+                .await
+                .expect("accept");
+        let _ = handle_incoming_transfer_with_options(
+            &mut s,
+            IncomingTransferPolicy {
+                chunk_size: 4096,
+                max_transfer_bytes: 16 * 1024,
+                root_dir: Some(root_clone_p),
+            },
+        )
+        .await;
+    });
+    let mut h_sess_p =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs_p)
+            .await
+            .expect("connect");
+    let pull_err = pull_file_over_session_with_options(
+        &mut h_sess_p,
+        "pull_big.bin".to_string(),
+        &pull_dst,
+        TransferOptions {
+            chunk_size: 4096,
+            allow_compression: true,
+            max_transfer_bytes: 1024, // 1 KiB cap < 4 KiB file!
+        },
+    )
+    .await
+    .err()
+    .expect("pull exceeding max_transfer_bytes MUST be rejected");
+    assert_eq!(pull_err.error_code(), ErrorCode::PayloadTooLarge);
+    nt_p.await.expect("nt_p");
+    assert!(!pull_dst.exists());
+
+    // 4. BLAKE3 integrity mismatch MUST delete `.orbx.part` and leave zero corrupt file on disk!
+    let corrupt_dst = root_dir.join("corrupt_target.bin");
+    let (hs_c, ns_c) = duplex_pair();
+    let root_clone_c = root_dir.clone();
+    let nt_c = tokio::spawn(async move {
+        let mut s =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::FileTransfer, ns_c)
+                .await
+                .expect("accept");
+        handle_incoming_transfer_with_options(
+            &mut s,
+            IncomingTransferPolicy {
+                chunk_size: 4096,
+                max_transfer_bytes: 1024 * 1024,
+                root_dir: Some(root_clone_c),
+            },
+        )
+        .await
+        .expect("handle corrupt push");
+    });
+    let mut h_sess_c =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::FileTransfer, hs_c)
+            .await
+            .expect("connect");
+    // Send valid FilePushInit with a WRONG BLAKE3 hash, then send payload bytes.
+    h_sess_c
+        .send_msg(&E2eMsg::FilePushInit {
+            path: "corrupt_target.bin".to_string(),
+            total_size: 16,
+            blake3_hash: [0xFFu8; 32],
+        })
+        .await
+        .expect("send init");
+    let _ack1 = h_sess_c.recv_msg().await.expect("ack1");
+    h_sess_c
+        .send_msg(&E2eMsg::FileChunk {
+            seq: 0,
+            data: vec![0x11u8; 16],
+        })
+        .await
+        .expect("send chunk");
+    match h_sess_c.recv_msg().await.expect("final ack") {
+        Some(E2eMsg::FileAck { verified: false, .. }) => {}
+        other => panic!("expected verified=false FileAck, got {other:?}"),
+    }
+    nt_c.await.expect("nt_c");
+
+    assert!(
+        !corrupt_dst.exists(),
+        "corrupt transfer MUST NOT create target file"
+    );
+    let remaining_parts: Vec<_> = fs::read_dir(&root_dir)
+        .expect("read_dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".orbx.part"))
+        .collect();
+    assert!(
+        remaining_parts.is_empty(),
+        "BLAKE3 failure MUST leave zero `.orbx.part` residue, found: {remaining_parts:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orbx09_ipc_preauth_rejects_oversized_frame_without_large_allocation() {
+    use crate::daemon::{MAX_IPC_PREAUTH_FRAME_BYTES, read_ipc_frame_with_limit};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let dir = temp_test_dir("orbx09_ipc_preauth");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    let daemon = start_daemon_with_transport(
+        hub.connect_peer(true),
+        DaemonStartConfig {
+            endpoint: HubEndpointConfig::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+                "localhost",
+                TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+                None,
+            ),
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let daemon_task = tokio::spawn(async move { daemon.serve().await.expect("serve") });
+    let state = read_state_file(&state_path).expect("read state");
+
+    // Unauthorized local client advertises a 4 MiB frame length (> 256 B pre-auth cap) WITHOUT
+    // even sending 4 MiB of data — daemon MUST reject immediately before allocating 4 MiB!
+    let mut raw_conn = TcpStream::connect(state.addr).await.expect("connect");
+    let oversized_len = (4 * 1024 * 1024u32).max((MAX_IPC_PREAUTH_FRAME_BYTES as u32) + 1);
+    raw_conn
+        .write_all(&oversized_len.to_be_bytes())
+        .await
+        .expect("write oversized length header");
+    raw_conn.flush().await.expect("flush");
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_ipc_frame_with_limit::<_, IpcResponse>(&mut raw_conn, 4096),
+    )
+    .await
+    .expect("daemon must reject oversized pre-auth frame immediately without blocking for 4 MiB")
+    .expect("read reply")
+    .expect("some error reply");
+
+    match reply {
+        IpcResponse::Error { code, msg } => {
+            assert_eq!(code, ErrorCode::AuthFailed);
+            assert!(msg.contains("oversized") || msg.contains("pre-auth"));
+        }
+        other => panic!("expected AuthFailed for oversized pre-auth frame, got {other:?}"),
+    }
+
+    // Legitimate authenticated Ping still succeeds cleanly afterwards.
+    let ping = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Ping)
+        .await
+        .expect("legit ping");
+    assert!(matches!(ping, IpcResponse::Pong));
+
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    daemon_task.await.expect("daemon done");
     let _ = fs::remove_dir_all(&dir);
 }

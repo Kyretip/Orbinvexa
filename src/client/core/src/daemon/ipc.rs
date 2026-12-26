@@ -8,18 +8,29 @@ use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroize;
 
 use crate::daemon::domain::{
-    AuthenticatedIpcRequest, DaemonBootResult, IpcAuthToken, IpcCommand, IpcResponse,
+    DaemonBootResult, IpcAuthToken, IpcCommand, IpcPreAuth, IpcResponse,
 };
 use crate::error::ClientError;
 
 /// Maximum local IPC frame size (16 MiB — comfortably accommodates 8 MiB `FsRead`/`FsWrite`/`Exec` payloads).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-fn ipc_bincode() -> impl Options {
+/// Strict pre-authentication IPC frame cap (256 bytes) enforced BEFORE verifying `ipc_token`
+/// so unauthenticated local peers can never trigger 16 MiB allocations (`ORBX-09`).
+pub const MAX_IPC_PREAUTH_FRAME_BYTES: usize = 256;
+
+/// Short read timeout for the initial pre-auth token handshake (`ORBX-09`).
+pub const IPC_PREAUTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn ipc_bincode_with_limit(limit: u64) -> impl Options {
     bincode::DefaultOptions::new()
-        .with_limit(MAX_IPC_FRAME_BYTES as u64)
+        .with_limit(limit)
         .with_fixint_encoding()
         .reject_trailing_bytes()
+}
+
+fn ipc_bincode() -> impl Options {
+    ipc_bincode_with_limit(MAX_IPC_FRAME_BYTES as u64)
 }
 
 /// Binds a TCP listener strictly on `127.0.0.1:0` (OS-assigned ephemeral loopback port).
@@ -63,8 +74,21 @@ where
     Ok(())
 }
 
-/// Reads a length-prefixed (`u32 BE`) bincode-serialized frame.
+/// Reads a length-prefixed (`u32 BE`) bincode-serialized frame bounded by `MAX_IPC_FRAME_BYTES`.
 pub async fn read_ipc_frame<R, T>(reader: &mut R) -> Result<Option<T>, ClientError>
+where
+    R: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    read_ipc_frame_with_limit(reader, MAX_IPC_FRAME_BYTES).await
+}
+
+/// Reads a length-prefixed (`u32 BE`) bincode-serialized frame strictly capped at `max_bytes`
+/// BEFORE allocating the receive buffer (`ORBX-09`).
+pub async fn read_ipc_frame_with_limit<R, T>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<T>, ClientError>
 where
     R: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
@@ -77,9 +101,9 @@ where
     }
 
     let frame_len = u32::from_be_bytes(len_hdr) as usize;
-    if frame_len == 0 || frame_len > MAX_IPC_FRAME_BYTES {
+    if frame_len == 0 || frame_len > max_bytes {
         return Err(ClientError::InvalidArgument(format!(
-            "invalid IPC frame length: {frame_len}"
+            "invalid IPC frame length: {frame_len} (max {max_bytes})"
         )));
     }
 
@@ -89,14 +113,15 @@ where
         return Err(ClientError::Io(err));
     }
 
-    let decoded_res = ipc_bincode().deserialize::<T>(&buf);
+    let decoded_res = ipc_bincode_with_limit(max_bytes as u64).deserialize::<T>(&buf);
     buf.zeroize();
     let decoded = decoded_res
         .map_err(|err| ClientError::Transport(format!("IPC deserialize failed: {err}")))?;
     Ok(Some(decoded))
 }
 
-/// Sends a single authenticated [`IpcCommand`] to the local daemon at `addr`.
+/// Sends a single authenticated [`IpcCommand`] to the local daemon at `addr` using the two-phase
+/// pre-auth handshake (`<= 256 B` token frame first, then command frame, `ORBX-09`).
 pub async fn send_ipc_request(
     addr: SocketAddr,
     ipc_token: &str,
@@ -111,11 +136,29 @@ pub async fn send_ipc_request(
     let mut stream = TcpStream::connect(addr).await?;
     let _ = stream.set_nodelay(true);
 
-    let req = AuthenticatedIpcRequest {
+    let preauth = IpcPreAuth {
         ipc_token: ipc_token.to_string(),
-        command,
     };
-    write_ipc_frame(&mut stream, &req).await?;
+    write_ipc_frame(&mut stream, &preauth).await?;
+    drop(preauth);
+
+    // Wait for compact pre-auth decision before transmitting any potentially large command frame.
+    match read_ipc_frame_with_limit::<_, IpcResponse>(&mut stream, 4096).await? {
+        Some(IpcResponse::Pong) => {}
+        Some(err_resp @ IpcResponse::Error { .. }) => return Ok(err_resp),
+        Some(other) => {
+            return Err(ClientError::Transport(format!(
+                "unexpected IPC pre-auth reply: {other:?}"
+            )));
+        }
+        None => {
+            return Err(ClientError::Transport(
+                "daemon closed IPC socket during pre-auth handshake".to_string(),
+            ));
+        }
+    }
+
+    write_ipc_frame(&mut stream, &command).await?;
 
     match read_ipc_frame::<_, IpcResponse>(&mut stream).await? {
         Some(resp) => Ok(resp),
@@ -137,19 +180,6 @@ pub async fn send_ipc_request_with_timeout(
         .map_err(|_| ClientError::Timeout)?
 }
 
-/// Authenticated boot-notification payload sent from detached `__daemon-serve` back to `orbinvexa up`.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct AuthenticatedBootNotice {
-    nonce: String,
-    result: DaemonBootResult,
-}
-
-impl Drop for AuthenticatedBootNotice {
-    fn drop(&mut self) {
-        self.nonce.zeroize();
-    }
-}
-
 /// Sends a one-shot [`DaemonBootResult`] from detached `__daemon-serve` to the waiting `orbinvexa up` parent.
 pub async fn send_boot_notification(
     notify_addr: SocketAddr,
@@ -163,11 +193,12 @@ pub async fn send_boot_notification(
     }
     let mut stream = TcpStream::connect(notify_addr).await?;
     let _ = stream.set_nodelay(true);
-    let payload = AuthenticatedBootNotice {
-        nonce: boot_nonce.to_string(),
-        result,
+    let preauth = IpcPreAuth {
+        ipc_token: boot_nonce.to_string(),
     };
-    write_ipc_frame(&mut stream, &payload).await
+    write_ipc_frame(&mut stream, &preauth).await?;
+    drop(preauth);
+    write_ipc_frame(&mut stream, &result).await
 }
 
 /// Waits on `listener` for the detached `__daemon-serve` child to report its authenticated [`DaemonBootResult`].
@@ -189,14 +220,20 @@ pub async fn recv_boot_notification(
             continue;
         }
         let _ = stream.set_nodelay(true);
-        if let Ok(Ok(Some(notice))) = tokio::time::timeout(
-            Duration::from_secs(3),
-            read_ipc_frame::<_, AuthenticatedBootNotice>(&mut stream),
+        let preauth_res = tokio::time::timeout(
+            IPC_PREAUTH_TIMEOUT,
+            read_ipc_frame_with_limit::<_, IpcPreAuth>(&mut stream, MAX_IPC_PREAUTH_FRAME_BYTES),
         )
-        .await
-            && expected_nonce.verify(&notice.nonce)
+        .await;
+        if let Ok(Ok(Some(preauth))) = preauth_res
+            && expected_nonce.verify(&preauth.ipc_token)
+            && let Ok(Ok(Some(result))) = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_ipc_frame_with_limit::<_, DaemonBootResult>(&mut stream, 64 * 1024),
+            )
+            .await
         {
-            return Ok(notice.result.clone());
+            return Ok(result);
         }
     }
 }

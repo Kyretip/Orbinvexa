@@ -17,16 +17,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::client::OrbinvexaClient;
 use crate::daemon::domain::{
-    AuthenticatedIpcRequest, ConnectedNodeInfo, DaemonStateFile, DaemonStatusReport, IpcAuthToken,
-    IpcCommand, IpcResponse,
+    ConnectedNodeInfo, DaemonStateFile, DaemonStatusReport, IpcAuthToken, IpcCommand, IpcPreAuth,
+    IpcResponse,
 };
-use crate::daemon::ipc::{bind_loopback_listener, read_ipc_frame, write_ipc_frame};
+use crate::daemon::ipc::{
+    IPC_PREAUTH_TIMEOUT, MAX_IPC_PREAUTH_FRAME_BYTES, bind_loopback_listener, read_ipc_frame,
+    read_ipc_frame_with_limit, write_ipc_frame,
+};
 use crate::daemon::state::{read_state_file, remove_state_file, write_state_file};
 use crate::domain::{
     ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig, TlsPinMode,
@@ -39,6 +42,9 @@ use crate::session::{E2eStreamSession, HandshakeContext};
 use crate::transfer::{
     TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
 };
+
+/// Hard cap on concurrent local IPC connections accepted by `RunningDaemon::serve` (`ORBX-09`).
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 
 /// Channel initialization strategy when bringing up the persistent daemon (`orbinvexa up`).
 #[derive(Clone)]
@@ -83,6 +89,11 @@ struct TrackedNode {
 struct PeerRegistryState {
     nodes: HashMap<PeerId, TrackedNode>,
     probing: HashSet<PeerId>,
+    /// Session-lifetime verified `nickname -> IdentityPublicKey` lock (`ORBX-01`).
+    /// Never cleared on `PeerDisconnected` so a rogue peer cannot shadow a verified nickname.
+    verified_nicknames: HashMap<String, IdentityPublicKey>,
+    /// Recorded nickname shadowing violations rejected during E2E `PeerProfile` verification.
+    shadowing_violations: HashMap<String, String>,
     next_join_order: u64,
 }
 
@@ -99,8 +110,11 @@ struct DaemonShared {
     evict_idle_under_pressure: bool,
     local_nickname: Option<String>,
     default_chunk_size: usize,
+    max_transfer_bytes: u64,
     controller_identity: Arc<IdentityKeyPair>,
+    expected_node_key: Option<IdentityPublicKey>,
     hub_pin_bytes: [u8; 32],
+    channel_e2e_psk: Option<Zeroizing<[u8; 32]>>,
     started_at_ms: u64,
     started_instant: Instant,
     invite_key: Option<Zeroizing<String>>,
@@ -157,14 +171,15 @@ impl RunningDaemon {
     pub async fn serve(mut self) -> Result<(), ClientError> {
         let shared = Arc::clone(&self.shared);
 
-        // Kick off initial E2E PeerProfile probes for any pre-existing blind Node peers.
-        if shared.nickname_policy == NicknamePolicy::Blind {
+        // Kick off initial E2E PeerProfile probes for ALL pre-existing Node peers (even under
+        // HubVisible — ORBX-02: never trust Hub-reported plaintext nicknames).
+        {
             let initial_nodes: Vec<PeerId> = {
                 let guard = shared.registry.read().await;
                 guard.nodes.keys().copied().collect()
             };
             for pid in initial_nodes {
-                spawn_blind_profile_probe(Arc::clone(&shared), pid);
+                spawn_e2e_profile_probe(Arc::clone(&shared), pid);
             }
         }
 
@@ -173,6 +188,8 @@ impl RunningDaemon {
         let ctrl_handle = tokio::spawn(async move {
             run_control_observer(ctrl_shared).await;
         });
+
+        let ipc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
 
         info!(
             ipc_addr = %shared.ipc_addr,
@@ -197,10 +214,14 @@ impl RunningDaemon {
                             if !peer_addr.ip().is_loopback() {
                                 continue;
                             }
+                            let Ok(permit) = Arc::clone(&ipc_semaphore).try_acquire_owned() else {
+                                warn!("daemon IPC concurrency cap ({MAX_CONCURRENT_IPC_CONNS}) reached; dropping excess local connection");
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             let worker_shared = Arc::clone(&shared);
                             tokio::spawn(async move {
-                                handle_ipc_connection(worker_shared, stream).await;
+                                handle_ipc_connection(worker_shared, stream, permit).await;
                             });
                         }
                         Err(err) => {
@@ -249,8 +270,14 @@ pub async fn start_daemon_with_transport(
     transport: Arc<dyn TransportPort>,
     config: DaemonStartConfig,
 ) -> Result<RunningDaemon, ClientError> {
-    let mut client = OrbinvexaClient::with_transport(transport);
+    let mut client = OrbinvexaClient::with_transport(Arc::clone(&transport));
     client.set_local_nickname(config.endpoint.nickname.clone());
+    client.set_expected_node_key(config.endpoint.expected_node_key);
+    client.set_max_transfer_bytes(config.endpoint.max_transfer_bytes);
+    client.set_hub_pin_bytes(resolve_hub_pin_bytes(
+        &config.endpoint.tls_pin,
+        transport.peer_cert_sha256_hex().as_deref(),
+    ));
     client
         .negotiate_capabilities(config.endpoint.strict_blind)
         .await?;
@@ -357,18 +384,18 @@ async fn finish_daemon_startup(
     let hub_display = config.endpoint.hub_addr.to_string();
 
     // Seed initial PeerRegistry with any pre-existing Node peers in the channel.
+    // ORBX-02: Never populate `nickname` from Hub-reported PeerJoined; always verify via E2E PeerProfile.
     let mut initial_reg = PeerRegistryState::default();
     let mut sorted_peers = handle.known_peers.clone();
     sorted_peers.sort_by_key(|(pid, _)| pid.as_u32());
     for (peer_id, role) in sorted_peers {
         if role == PeerRole::Node {
             initial_reg.next_join_order += 1;
-            let nickname = handle.peer_nicknames.get(&peer_id).cloned();
             initial_reg.nodes.insert(
                 peer_id,
                 TrackedNode {
                     peer_id,
-                    nickname,
+                    nickname: None,
                     join_order: initial_reg.next_join_order,
                     node_public_key: None,
                     sas: None,
@@ -418,8 +445,11 @@ async fn finish_daemon_startup(
         evict_idle_under_pressure,
         local_nickname: config.endpoint.nickname,
         default_chunk_size: effective_chunk.max(DEFAULT_TRANSFER_CHUNK_SIZE.min(effective_chunk)),
+        max_transfer_bytes: config.endpoint.max_transfer_bytes.max(1),
         controller_identity,
+        expected_node_key: config.endpoint.expected_node_key,
         hub_pin_bytes,
+        channel_e2e_psk: handle.e2e_psk,
         started_at_ms,
         started_instant: Instant::now(),
         invite_key,
@@ -478,16 +508,12 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
             Ok(Some(ControlMsg::PeerJoined {
                 peer_id,
                 role,
-                nickname,
                 ..
             })) => {
                 if role == PeerRole::Node {
                     let pid = PeerId::new(peer_id);
-                    let visible_nick = if shared.nickname_policy == NicknamePolicy::HubVisible {
-                        nickname
-                    } else {
-                        None
-                    };
+                    // ORBX-02: Never trust Hub-reported plaintext `PeerJoined.nickname` even under HubVisible.
+                    // Always resolve and authenticate nicknames strictly via E2E Double Ratchet `PeerProfile`.
                     {
                         let mut reg = shared.registry.write().await;
                         reg.next_join_order += 1;
@@ -496,23 +522,17 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
                             .entry(pid)
                             .and_modify(|n| {
                                 n.join_order = order;
-                                if visible_nick.is_some() {
-                                    n.nickname = visible_nick.clone();
-                                }
                             })
                             .or_insert(TrackedNode {
                                 peer_id: pid,
-                                nickname: visible_nick,
+                                nickname: None,
                                 join_order: order,
                                 node_public_key: None,
                                 sas: None,
                             });
                     }
                     shared.peer_notify.notify_waiters();
-
-                    if shared.nickname_policy == NicknamePolicy::Blind {
-                        spawn_blind_profile_probe(Arc::clone(&shared), pid);
-                    }
+                    spawn_e2e_profile_probe(Arc::clone(&shared), pid);
                 }
             }
             Ok(Some(ControlMsg::PeerDisconnected { peer_id, reason })) => {
@@ -521,6 +541,8 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
                     let mut reg = shared.registry.write().await;
                     reg.nodes.remove(&pid);
                     reg.probing.remove(&pid);
+                    // ORBX-01: Intentionally NEVER remove from `reg.verified_nicknames` so a
+                    // disconnected Node's verified nickname cannot be shadowed by another pubkey.
                 }
                 shared.peer_notify.notify_waiters();
                 debug!(peer_id, %reason, "node disconnected from daemon channel");
@@ -549,8 +571,9 @@ async fn run_control_observer(shared: Arc<DaemonShared>) {
 }
 
 /// Probes a newly joined Node's encrypted [`E2eMsg::PeerProfile`] over an isolated
-/// Double Ratchet `Command` stream and caches the decrypted nickname in local RAM only.
-fn spawn_blind_profile_probe(shared: Arc<DaemonShared>, peer_id: PeerId) {
+/// mutually authenticated Double Ratchet `Command` stream, enforcing session-lifetime
+/// `nickname -> IdentityPublicKey` anti-shadowing (`ORBX-01`, `ORBX-02`).
+fn spawn_e2e_profile_probe(shared: Arc<DaemonShared>, peer_id: PeerId) {
     tokio::spawn(async move {
         {
             let mut reg = shared.registry.write().await;
@@ -565,26 +588,40 @@ fn spawn_blind_profile_probe(shared: Arc<DaemonShared>, peer_id: PeerId) {
             }
         }
 
-        let probe_res = query_blind_peer_profile(&shared, peer_id).await;
+        let probe_res = query_e2e_peer_profile(&shared, peer_id).await;
 
         {
             let mut reg = shared.registry.write().await;
             reg.probing.remove(&peer_id);
-            if let Ok(Some(nick)) = probe_res
-                && let Some(node) = reg.nodes.get_mut(&peer_id)
-            {
-                node.nickname = Some(nick);
+            if let Ok(Some((nick, node_pk))) = probe_res {
+                if let Some(pinned_pk) = reg.verified_nicknames.get(&nick)
+                    && !pinned_pk.ct_eq(&node_pk)
+                {
+                    let violation = format!(
+                        "nickname shadowing detected: peer {peer_id} claimed verified nickname '{nick}' with a different Node Ed25519 identity key"
+                    );
+                    warn!("{violation}");
+                    reg.nodes.remove(&peer_id);
+                    reg.shadowing_violations.insert(nick, violation);
+                } else {
+                    reg.verified_nicknames.entry(nick.clone()).or_insert(node_pk);
+                    reg.shadowing_violations.remove(&nick);
+                    if let Some(node) = reg.nodes.get_mut(&peer_id) {
+                        node.nickname = Some(nick);
+                    }
+                }
             }
         }
         shared.peer_notify.notify_waiters();
     });
 }
 
-async fn query_blind_peer_profile(
+async fn query_e2e_peer_profile(
     shared: &DaemonShared,
     target: PeerId,
-) -> Result<Option<String>, ClientError> {
+) -> Result<Option<(String, IdentityPublicKey)>, ClientError> {
     let mut session = open_authenticated_stream_session(shared, target, StreamType::Command).await?;
+    let node_pk = session.remote_identity();
     let local = shared.local_nickname.clone().unwrap_or_default();
     session
         .send_msg(&E2eMsg::PeerProfile { nickname: local })
@@ -592,37 +629,53 @@ async fn query_blind_peer_profile(
     let reply = session.recv_msg().await?;
     session.shutdown().await;
 
-    match reply {
-        Some(E2eMsg::PeerProfile { nickname }) => {
+    match (reply, node_pk) {
+        (Some(E2eMsg::PeerProfile { nickname }), Some(pk)) => {
             let trimmed = nickname.trim().to_string();
             if trimmed.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(trimmed))
+                Ok(Some((trimmed, pk)))
             }
         }
         _ => Ok(None),
     }
 }
 
-async fn handle_ipc_connection(shared: Arc<DaemonShared>, mut stream: TcpStream) {
-    let req_opt = match tokio::time::timeout(
-        Duration::from_secs(5),
-        read_ipc_frame::<_, AuthenticatedIpcRequest>(&mut stream),
+async fn handle_ipc_connection(
+    shared: Arc<DaemonShared>,
+    mut stream: TcpStream,
+    _permit: OwnedSemaphorePermit,
+) {
+    // ORBX-09: Verify pre-auth token in a strictly bounded <= 256 B frame BEFORE allowing any 16 MiB allocation.
+    let preauth_res = tokio::time::timeout(
+        IPC_PREAUTH_TIMEOUT,
+        read_ipc_frame_with_limit::<_, IpcPreAuth>(&mut stream, MAX_IPC_PREAUTH_FRAME_BYTES),
     )
-    .await
-    {
-        Ok(Ok(frame)) => frame,
-        _ => return,
+    .await;
+
+    let mut preauth = match preauth_res {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(None)) => return,
+        Ok(Err(_)) => {
+            let _ = write_ipc_frame(
+                &mut stream,
+                &IpcResponse::Error {
+                    code: ErrorCode::AuthFailed,
+                    msg: "unauthorized local IPC request: oversized or malformed pre-auth frame"
+                        .to_string(),
+                },
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        Err(_) => return,
     };
 
-    let Some(mut req) = req_opt else {
-        return;
-    };
-
-    // Constant-time 32-byte IPC token verification BEFORE touching any command logic.
-    let authorized = shared.ipc_token.verify(&req.ipc_token);
-    zeroize::Zeroize::zeroize(&mut req.ipc_token);
+    // Constant-time 32-byte IPC token verification BEFORE reading any command payload.
+    let authorized = shared.ipc_token.verify(&preauth.ipc_token);
+    zeroize::Zeroize::zeroize(&mut preauth.ipc_token);
 
     if !authorized {
         let _ = write_ipc_frame(
@@ -633,15 +686,34 @@ async fn handle_ipc_connection(shared: Arc<DaemonShared>, mut stream: TcpStream)
             },
         )
         .await;
+        let _ = stream.shutdown().await;
         return;
     }
 
-    let is_shutdown = matches!(
-        req.command,
-        IpcCommand::Shutdown | IpcCommand::ShutdownLeave
-    );
-    let close_channel = !matches!(req.command, IpcCommand::ShutdownLeave);
-    let response = dispatch_ipc_command(&shared, req.command.clone()).await;
+    if write_ipc_frame(&mut stream, &IpcResponse::Pong)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let cmd_opt = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_ipc_frame::<_, IpcCommand>(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(frame)) => frame,
+        _ => return,
+    };
+
+    let Some(command) = cmd_opt else {
+        return;
+    };
+
+    let is_shutdown = matches!(command, IpcCommand::Shutdown | IpcCommand::ShutdownLeave);
+    let close_channel = !matches!(command, IpcCommand::ShutdownLeave);
+    let response = dispatch_ipc_command(&shared, command).await;
     let _ = write_ipc_frame(&mut stream, &response).await;
     let _ = stream.shutdown().await;
 
@@ -708,6 +780,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             remote_path,
             local_path,
             no_compress,
+            max_transfer_bytes,
         } => match execute_mux_pull(
             shared,
             peer,
@@ -716,6 +789,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             remote_path,
             &local_path,
             no_compress,
+            max_transfer_bytes,
         )
         .await
         {
@@ -730,6 +804,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             remote_path,
             chunk_size,
             no_compress,
+            max_transfer_bytes,
         } => {
             match execute_mux_push(
                 shared,
@@ -740,6 +815,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
                 remote_path,
                 chunk_size,
                 no_compress,
+                max_transfer_bytes,
             )
             .await
             {
@@ -833,17 +909,19 @@ async fn resolve_target_peer(
                 {
                     return Ok(found.peer_id);
                 }
-                if shared.nickname_policy == NicknamePolicy::Blind {
-                    for n in reg.nodes.values() {
-                        if n.nickname.is_none() && !reg.probing.contains(&n.peer_id) {
-                            unprobed.push(n.peer_id);
-                        }
+                if let Some(violation) = reg.shadowing_violations.get(target_name) {
+                    return Err(ClientError::PolicyViolation(violation.clone()));
+                }
+                // ORBX-02: Always trigger E2E PeerProfile probes regardless of Hub nickname policy.
+                for n in reg.nodes.values() {
+                    if n.nickname.is_none() && !reg.probing.contains(&n.peer_id) {
+                        unprobed.push(n.peer_id);
                     }
                 }
             }
 
             for pid in unprobed {
-                spawn_blind_profile_probe(Arc::clone(shared), pid);
+                spawn_e2e_profile_probe(Arc::clone(shared), pid);
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -888,19 +966,24 @@ async fn resolve_target_peer(
 }
 
 /// Opens a fresh isolated QUIC stream with mutually authenticated Ed25519 `HandshakeInitV2`/`AckV2`,
-/// enforcing first-seen Node identity pinning per `PeerId` and recording the 48-bit Connection SAS.
+/// enforcing `--node-pubkey` / first-seen Node identity pinning, channel `e2e_psk` binding (`ORBX-01`),
+/// stream routing binding (`ORBX-02`), and 64-bit Connection SAS (`ORBX-07`).
 async fn open_authenticated_stream_session(
     shared: &DaemonShared,
     target: PeerId,
     stream_type: StreamType,
 ) -> Result<E2eStreamSession, ClientError> {
-    let pinned_node_key = {
+    let pinned_node_key = if let Some(explicit_pk) = shared.expected_node_key {
+        Some(explicit_pk)
+    } else {
         let reg = shared.registry.read().await;
         reg.nodes.get(&target).and_then(|n| n.node_public_key)
     };
     let ctx = HandshakeContext {
         channel_id: shared.channel_id.clone(),
         hub_pin_bytes: shared.hub_pin_bytes,
+        self_peer_id: shared.self_peer_id,
+        e2e_psk: shared.channel_e2e_psk.clone(),
     };
     let stream = shared
         .transport
@@ -1083,6 +1166,7 @@ async fn execute_mux_fs_write(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_mux_pull(
     shared: &Arc<DaemonShared>,
     peer: Option<u32>,
@@ -1091,6 +1175,7 @@ async fn execute_mux_pull(
     remote_path: String,
     local_path: &Path,
     no_compress: bool,
+    max_transfer_bytes: Option<u64>,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let mut session =
@@ -1102,6 +1187,9 @@ async fn execute_mux_pull(
         TransferOptions {
             chunk_size: shared.default_chunk_size,
             allow_compression: !no_compress,
+            max_transfer_bytes: max_transfer_bytes
+                .unwrap_or(shared.max_transfer_bytes)
+                .max(1),
         },
     )
     .await;
@@ -1119,6 +1207,7 @@ async fn execute_mux_push(
     remote_path: String,
     chunk_size: Option<usize>,
     no_compress: bool,
+    max_transfer_bytes: Option<u64>,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let effective_chunk = chunk_size
@@ -1133,6 +1222,9 @@ async fn execute_mux_push(
         TransferOptions {
             chunk_size: effective_chunk,
             allow_compression: !no_compress,
+            max_transfer_bytes: max_transfer_bytes
+                .unwrap_or(shared.max_transfer_bytes)
+                .max(1),
         },
     )
     .await;

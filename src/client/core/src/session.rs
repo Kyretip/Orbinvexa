@@ -1,5 +1,6 @@
 //! Double Ratchet E2E encrypted stream session over a [`RelayStream`] with
-//! Phase 11 mutual Ed25519 authentication and BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`).
+//! mutual Ed25519 authentication, channel `e2e_psk` binding (`ORBX-01`), stream route binding
+//! (`ORBX-02`), and 64-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX-XXXX`, `ORBX-07`).
 
 use crypto::{
     CryptoError, DhKeyPair, HANDSHAKE_ACK_V2_DOMAIN, HANDSHAKE_INIT_V2_DOMAIN, IdentityKeyPair,
@@ -7,6 +8,7 @@ use crypto::{
     build_handshake_init_v2_transcript, derive_connection_sas,
 };
 use proto::{BincodeCodec, E2eMsg, ErrorCode, MessageCodec, PeerId, StreamType};
+use std::fmt;
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
@@ -17,11 +19,26 @@ use crate::adapters::framing::{
 use crate::error::ClientError;
 use crate::ports::RelayStream;
 
-/// Channel and Hub TLS pin context cryptographically bound into Phase 11 Ed25519 handshakes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Channel, canonical Hub TLS pin, local PeerId, and optional `e2e_psk` context cryptographically
+/// bound into `HandshakeInitV2` / `HandshakeAckV2` (`ORBX-01`, `ORBX-02`, `ORBX-07`).
+#[derive(Clone)]
 pub struct HandshakeContext {
     pub channel_id: String,
     pub hub_pin_bytes: [u8; 32],
+    /// Local peer ID assigned by the Hub (`initiator_peer_id` on Controller, `target_peer_id` on Node).
+    pub self_peer_id: PeerId,
+    /// Domain-separated channel E2E pre-shared key (NEVER sent to Hub; `None` only for passwordless channels).
+    pub e2e_psk: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl fmt::Debug for HandshakeContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeContext")
+            .field("channel_id", &self.channel_id)
+            .field("self_peer_id", &self.self_peer_id)
+            .field("has_e2e_psk", &self.e2e_psk.is_some())
+            .finish()
+    }
 }
 
 /// End-to-end encrypted bidirectional stream powered by Signal-like [`RatchetSession`].
@@ -41,10 +58,11 @@ pub struct E2eStreamSession {
 
 impl E2eStreamSession {
     /// Zero-Trust **Initiator (Controller)** handshake (`HandshakeInitV2` -> `HandshakeAckV2`):
-    /// - Signs the channel + Hub TLS pin + ephemeral X25519 pubkey with `controller_identity`.
-    /// - Strictly verifies the Node's Ed25519 `HandshakeAckV2` signature.
-    /// - Enforces first-seen Node identity pinning (`pinned_node_key`) to catch active Hub MITM.
-    /// - Derives the 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`).
+    /// - Signs channel + canonical Hub SHA-256 pin + `(initiator_peer_id, target_peer_id, stream_type)`
+    ///   + ephemeral X25519 pubkey + optional `e2e_psk` with `controller_identity`.
+    /// - Strictly verifies the Node's Ed25519 `HandshakeAckV2` signature (bound to `e2e_psk` & route).
+    /// - Enforces Node identity pinning (`pinned_node_key`) to catch active Hub MITM.
+    /// - Mixes `e2e_psk` into `RatchetSession` initial root key and derives the 64-bit Connection SAS.
     pub async fn connect_initiator_authenticated(
         peer_id: PeerId,
         stream_type: StreamType,
@@ -53,12 +71,30 @@ impl E2eStreamSession {
         controller_identity: &IdentityKeyPair,
         pinned_node_key: Option<IdentityPublicKey>,
     ) -> Result<Self, ClientError> {
+        let initiator_peer_id = ctx.self_peer_id.as_u32();
+        let target_peer_id = peer_id.as_u32();
+        let stream_type_u8 = stream_type.as_u8();
+        let psk_ref = ctx.e2e_psk.as_deref();
+
+        if initiator_peer_id == 0 || target_peer_id == 0 || initiator_peer_id == target_peer_id {
+            return Err(ClientError::PolicyViolation(format!(
+                "invalid E2E handshake peer routing tuple (initiator={initiator_peer_id}, target={target_peer_id})"
+            )));
+        }
+
         let ephemeral = DhKeyPair::generate();
         let init_eph_bytes = *ephemeral.public_key().as_bytes();
         let ctrl_pk_bytes = *controller_identity.public_key().as_bytes();
 
-        let init_transcript =
-            build_handshake_init_v2_transcript(&ctx.channel_id, &ctx.hub_pin_bytes, &init_eph_bytes);
+        let init_transcript = build_handshake_init_v2_transcript(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            initiator_peer_id,
+            target_peer_id,
+            stream_type_u8,
+            &init_eph_bytes,
+            psk_ref,
+        );
         let init_sig = controller_identity.sign(HANDSHAKE_INIT_V2_DOMAIN, &init_transcript);
 
         write_handshake_frame(
@@ -111,16 +147,25 @@ impl E2eStreamSession {
         let ack_transcript = build_handshake_ack_v2_transcript(
             &ctx.channel_id,
             &ctx.hub_pin_bytes,
+            initiator_peer_id,
+            target_peer_id,
+            stream_type_u8,
             &init_eph_bytes,
             &remote_eph_bytes,
             &ctrl_pk_bytes,
+            psk_ref,
         );
         node_pk.verify(HANDSHAKE_ACK_V2_DOMAIN, &ack_transcript, &node_sig)?;
 
         let remote_pub = PublicKeyBytes::new(remote_eph_bytes);
         let shared_secret = ephemeral.diffie_hellman(&remote_pub)?;
-        let ratchet = RatchetSession::init_initiator(shared_secret, remote_pub)?;
-        let sas = derive_connection_sas(&ctx.channel_id, &ctrl_pk_bytes, &node_pk_bytes);
+        let ratchet = RatchetSession::init_initiator_with_psk(shared_secret, remote_pub, psk_ref)?;
+        let sas = derive_connection_sas(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            &ctrl_pk_bytes,
+            &node_pk_bytes,
+        );
 
         Ok(Self {
             peer_id,
@@ -136,8 +181,9 @@ impl E2eStreamSession {
     /// Zero-Trust **Responder (Node)** handshake (`HandshakeInitV2` -> `HandshakeAckV2`):
     /// - Strictly rejects unsigned legacy `HandshakeInit` frames before Ratchet setup.
     /// - Verifies `controller_public_key == expected_controller_key` in constant time.
-    /// - Verifies Controller's Ed25519 signature over `(channel_id, hub_pin_bytes, ephemeral_pk)`.
-    /// - Signs `HandshakeAckV2` with `node_identity` and derives the 48-bit Connection SAS.
+    /// - Enforces `(initiator_peer_id == incoming.source_peer_id, target_peer_id == self_peer_id, stream_type)`
+    ///   and optional `e2e_psk` binding in Controller's Ed25519 signature (`ORBX-01`, `ORBX-02`).
+    /// - Signs `HandshakeAckV2` with `node_identity` and derives the 64-bit Connection SAS (`ORBX-07`).
     pub async fn accept_responder_authenticated(
         peer_id: PeerId,
         stream_type: StreamType,
@@ -146,6 +192,26 @@ impl E2eStreamSession {
         node_identity: &IdentityKeyPair,
         expected_controller_key: IdentityPublicKey,
     ) -> Result<Self, ClientError> {
+        let initiator_peer_id = peer_id.as_u32();
+        let target_peer_id = ctx.self_peer_id.as_u32();
+        let stream_type_u8 = stream_type.as_u8();
+        let psk_ref = ctx.e2e_psk.as_deref();
+
+        if initiator_peer_id == 0 || target_peer_id == 0 || initiator_peer_id == target_peer_id {
+            let _ = write_handshake_frame(
+                &mut stream.send,
+                &E2eMsg::Error {
+                    id: None,
+                    code: ErrorCode::PolicyViolation,
+                    msg: "invalid incoming relay stream peer routing tuple".to_string(),
+                },
+            )
+            .await;
+            return Err(ClientError::PolicyViolation(format!(
+                "invalid incoming E2E stream peer routing tuple (initiator={initiator_peer_id}, target={target_peer_id})"
+            )));
+        }
+
         let init = read_handshake_frame(&mut stream.recv)
             .await?
             .ok_or_else(|| {
@@ -210,7 +276,11 @@ impl E2eStreamSession {
         let init_transcript = build_handshake_init_v2_transcript(
             &ctx.channel_id,
             &ctx.hub_pin_bytes,
+            initiator_peer_id,
+            target_peer_id,
+            stream_type_u8,
             &remote_eph_bytes,
+            psk_ref,
         );
         if expected_controller_key
             .verify(HANDSHAKE_INIT_V2_DOMAIN, &init_transcript, &ctrl_sig)
@@ -221,7 +291,7 @@ impl E2eStreamSession {
                 &E2eMsg::Error {
                     id: None,
                     code: ErrorCode::AuthFailed,
-                    msg: "invalid controller Ed25519 handshake signature".to_string(),
+                    msg: "invalid controller Ed25519 handshake signature (possible stream misrouting or PSK mismatch)".to_string(),
                 },
             )
             .await;
@@ -232,15 +302,19 @@ impl E2eStreamSession {
         let responder_kp = DhKeyPair::generate();
         let responder_eph_bytes = *responder_kp.public_key().as_bytes();
         let shared_secret = responder_kp.diffie_hellman(&remote_pub)?;
-        let ratchet = RatchetSession::init_responder(shared_secret, responder_kp)?;
+        let ratchet = RatchetSession::init_responder_with_psk(shared_secret, responder_kp, psk_ref)?;
 
         let node_pk_bytes = *node_identity.public_key().as_bytes();
         let ack_transcript = build_handshake_ack_v2_transcript(
             &ctx.channel_id,
             &ctx.hub_pin_bytes,
+            initiator_peer_id,
+            target_peer_id,
+            stream_type_u8,
             &remote_eph_bytes,
             &responder_eph_bytes,
             &ctrl_pk_bytes,
+            psk_ref,
         );
         let node_sig = node_identity.sign(HANDSHAKE_ACK_V2_DOMAIN, &ack_transcript);
 
@@ -254,7 +328,12 @@ impl E2eStreamSession {
         )
         .await?;
 
-        let sas = derive_connection_sas(&ctx.channel_id, &ctrl_pk_bytes, &node_pk_bytes);
+        let sas = derive_connection_sas(
+            &ctx.channel_id,
+            &ctx.hub_pin_bytes,
+            &ctrl_pk_bytes,
+            &node_pk_bytes,
+        );
 
         Ok(Self {
             peer_id,
@@ -383,7 +462,7 @@ impl E2eStreamSession {
         self.remote_identity
     }
 
-    /// Returns the derived 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`), if authenticated.
+    /// Returns the derived 64-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX-XXXX`), if authenticated.
     #[inline]
     pub fn connection_sas(&self) -> Option<&str> {
         self.connection_sas.as_deref()

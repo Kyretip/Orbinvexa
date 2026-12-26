@@ -80,6 +80,14 @@ struct CliArgs {
     #[arg(long)]
     chunk_size: Option<usize>,
 
+    /// Hard upper bound in bytes for any single incoming/outgoing file transfer (default: 16 GiB).
+    #[arg(long, env = "ORBINVEXA_MAX_TRANSFER_BYTES")]
+    max_transfer_bytes: Option<u64>,
+
+    /// Optional filesystem jail root directory restricting push/pull/ls/read/write paths (`ORBX-08`).
+    #[arg(long, env = "ORBINVEXA_NODE_ROOT_DIR")]
+    root_dir: Option<PathBuf>,
+
     /// Maximum local Node session lifetime in seconds (default: 3600 = 1h; 0 = unlimited with security warning).
     #[arg(long, env = "ORBINVEXA_NODE_TTL_SECS")]
     ttl: Option<u64>,
@@ -147,12 +155,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             strict_blind: args.strict_blind,
             allow_hub_visible: args.allow_hub_visible,
             controller_pubkey: args.controller_pubkey.take(),
+            node_pubkey: None,
             identity_key_path: None,
             allow_unpinned_controller: args.allow_unpinned_controller,
             chunk_size: args.chunk_size,
+            max_transfer_bytes: args.max_transfer_bytes,
             wait_secs: None,
             node_ttl_secs: args.ttl,
             node_idle_timeout_secs: args.idle_timeout,
+            node_root_dir: args.root_dir.take(),
         },
     )?;
 
@@ -188,6 +199,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 resolved.node_idle_timeout_secs,
             ))
         },
+        max_transfer_bytes: resolved.max_transfer_bytes,
+        root_dir: resolved.node_root_dir,
+        handshake_timeout: None,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

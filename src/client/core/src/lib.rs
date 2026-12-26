@@ -28,8 +28,8 @@ pub use config::{
     DEFAULT_NODE_TTL_SECS, ResolvedClientSettings, resolve_client_settings,
 };
 pub use domain::{
-    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig,
-    ServerCapabilitiesInfo, TlsPinMode, TransferReport,
+    ChannelHandle, DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult,
+    HubEndpointConfig, ServerCapabilitiesInfo, TlsPinMode, TransferReport,
 };
 pub use error::{ClientError, classify_stream_io_error, map_io_error_code};
 pub use identity_store::{
@@ -39,9 +39,10 @@ pub use identity_store::{
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
 pub use session::{E2eStreamSession, HandshakeContext};
 pub use transfer::{
-    COMPRESSION_MIN_FILE_BYTES, MAX_TRANSFER_CHUNK_BYTES, TransferOptions,
-    handle_incoming_transfer, hash_local_file, pull_file_over_session_with_options,
-    push_file_over_session_with_options,
+    COMPRESSION_MIN_FILE_BYTES, IncomingTransferPolicy, MAX_TRANSFER_CHUNK_BYTES, TransferOptions,
+    handle_incoming_transfer, handle_incoming_transfer_with_options, hash_local_file,
+    pull_file_over_session_with_options, push_file_over_session_with_options,
+    resolve_confined_path,
 };
 
 /// Returns the active `(protocol_version, crypto_suite_version)` tuple.

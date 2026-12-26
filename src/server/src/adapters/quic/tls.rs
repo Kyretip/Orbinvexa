@@ -179,28 +179,17 @@ pub fn load_or_create_persistent_server_config_with_tuning(
             let cert_pem = certified.cert.pem();
             let mut key_pem = certified.key_pair.serialize_pem();
 
-            std::fs::write(cert_path, cert_pem.as_bytes()).map_err(|err| {
+            if let Err(err) = std::fs::write(cert_path, cert_pem.as_bytes()) {
                 key_pem.zeroize();
-                HubError::Tls(format!(
+                return Err(HubError::Tls(format!(
                     "failed to write persistent TLS cert {}: {err}",
                     cert_path.display()
-                ))
-            })?;
-
-            let write_key_res = std::fs::write(key_path, key_pem.as_bytes());
-            key_pem.zeroize();
-            write_key_res.map_err(|err| {
-                HubError::Tls(format!(
-                    "failed to write persistent TLS key {}: {err}",
-                    key_path.display()
-                ))
-            })?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+                )));
             }
+
+            let write_key_res = write_tls_private_key_secure(key_path, key_pem.as_bytes());
+            key_pem.zeroize();
+            write_key_res?;
 
             let cert_der_bytes = certified.cert.der().to_vec();
             let mut key_der_bytes = certified.key_pair.serialize_der();
@@ -315,6 +304,86 @@ fn decode_pem_or_der(raw: &[u8], expected_label: &str) -> Result<Vec<u8>, HubErr
         )));
     }
     Ok(raw.to_vec())
+}
+
+/// Atomically writes the Hub's persistent TLS private key without a `0644` TOCTOU window (`ORBX-09`):
+/// - Rejects symlink destinations.
+/// - Creates a unique sibling temp file with `0600` mode + `O_NOFOLLOW` on Unix from creation.
+/// - Propagates any permission errors (never swallows them with `let _ =`).
+fn write_tls_private_key_secure(key_path: &Path, key_bytes: &[u8]) -> Result<(), HubError> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if let Ok(meta) = std::fs::symlink_metadata(key_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(HubError::Tls(format!(
+            "refusing to write persistent TLS key through symlink: {}",
+            key_path.display()
+        )));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = key_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hub.key".to_string());
+    let tmp_name = format!(".{base}.{}.{nanos}.tmp", std::process::id());
+    let tmp_path = match key_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        HubError::Tls(format!(
+            "failed to create persistent TLS key temp file {}: {err}",
+            tmp_path.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(HubError::Tls(format!(
+                "failed to enforce 0600 permissions on persistent TLS key {}: {err}",
+                tmp_path.display()
+            )));
+        }
+    }
+
+    if let Err(err) = file.write_all(key_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(HubError::Tls(format!(
+            "failed to write persistent TLS key {}: {err}",
+            key_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(err) = std::fs::rename(&tmp_path, key_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(HubError::Tls(format!(
+            "failed to commit persistent TLS key {}: {err}",
+            key_path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn format_sha256_fingerprint(der: &[u8]) -> String {

@@ -7,6 +7,9 @@ use zeroize::Zeroize;
 use crate::daemon::domain::{DaemonStateFile, IpcCommand, IpcResponse};
 use crate::daemon::ipc::send_ipc_request_with_timeout;
 use crate::error::ClientError;
+use crate::identity_store::{
+    secure_purge_file_bytes, user_scoped_temp_dir, write_secret_file_atomic,
+};
 use std::time::Duration;
 
 /// Environment variable overriding the default `daemon.json` path.
@@ -48,7 +51,7 @@ pub fn resolve_state_file_path(explicit: Option<&Path>) -> PathBuf {
                 .join("orbinvexa")
                 .join("daemon.json");
         }
-        std::env::temp_dir().join("orbinvexa").join("daemon.json")
+        user_scoped_temp_dir().join("daemon.json")
     }
 
     #[cfg(not(windows))]
@@ -67,11 +70,12 @@ pub fn resolve_state_file_path(explicit: Option<&Path>) -> PathBuf {
                 .join("orbinvexa")
                 .join("daemon.json");
         }
-        std::env::temp_dir().join("orbinvexa").join("daemon.json")
+        user_scoped_temp_dir().join("daemon.json")
     }
 }
 
-/// Writes `daemon.json` atomically via a sibling temporary file with restricted permissions (`0600` on Unix).
+/// Writes `daemon.json` atomically via a sibling temporary file created directly with restricted
+/// permissions (`0600` on Unix, zero TOCTOU window, symlink rejection — `ORBX-09`).
 pub fn write_state_file(path: &Path, state: &DaemonStateFile) -> Result<(), ClientError> {
     if state.addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
         return Err(ClientError::InvalidArgument(
@@ -79,43 +83,13 @@ pub fn write_state_file(path: &Path, state: &DaemonStateFile) -> Result<(), Clie
         ));
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-
     let mut serialized = serde_json::to_string_pretty(state).map_err(|err| {
         ClientError::InvalidArgument(format!("failed to serialize daemon.json: {err}"))
     })?;
 
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let write_res = std::fs::write(&tmp_path, serialized.as_bytes());
+    let write_res = write_secret_file_atomic(path, serialized.as_bytes());
     serialized.zeroize();
-    write_res?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // On Windows, destination overwrite via rename can occasionally race; remove target and retry.
-        let _ = std::fs::remove_file(path);
-        if let Err(retry_err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ClientError::Io(retry_err));
-        }
-        let _ = err;
-    }
-
-    Ok(())
+    write_res
 }
 
 /// Reads and validates `daemon.json`, enforcing that `addr` is strictly `127.0.0.1:<port>`.
@@ -137,9 +111,9 @@ pub fn read_state_file(path: &Path) -> Result<DaemonStateFile, ClientError> {
     Ok(state)
 }
 
-/// Removes `daemon.json` if it exists (idempotent).
+/// Securely overwrites (`0x00`) and removes `daemon.json` if it exists (idempotent, `ORBX-09`).
 pub fn remove_state_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    let _ = secure_purge_file_bytes(path);
 }
 
 /// Probes `daemon.json` at `path`.

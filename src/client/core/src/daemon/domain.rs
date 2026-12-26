@@ -114,7 +114,7 @@ pub struct ConnectedNodeInfo {
     pub peer_id: u32,
     pub nickname: Option<String>,
     pub join_order: u64,
-    /// Human-verifiable 48-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX`) once authenticated.
+    /// Human-verifiable 64-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX-XXXX`) once authenticated.
     #[serde(default)]
     pub sas: Option<String>,
 }
@@ -151,6 +151,18 @@ impl Drop for DaemonStatusReport {
         if let Some(ref mut key) = self.invite_key {
             key.zeroize();
         }
+    }
+}
+
+/// Compact pre-authentication frame verified BEFORE allocating any 16 MiB command buffer (`ORBX-09`).
+#[derive(Serialize, Deserialize)]
+pub struct IpcPreAuth {
+    pub ipc_token: String,
+}
+
+impl Drop for IpcPreAuth {
+    fn drop(&mut self) {
+        self.ipc_token.zeroize();
     }
 }
 
@@ -218,6 +230,8 @@ pub enum IpcCommand {
         local_path: PathBuf,
         #[serde(default)]
         no_compress: bool,
+        #[serde(default)]
+        max_transfer_bytes: Option<u64>,
     },
     /// Upload file to a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
     Push {
@@ -229,6 +243,8 @@ pub enum IpcCommand {
         chunk_size: Option<usize>,
         #[serde(default)]
         no_compress: bool,
+        #[serde(default)]
+        max_transfer_bytes: Option<u64>,
     },
     /// Stop the local daemon and remove `daemon.json` WITHOUT closing the channel on the Hub (`orbinvexa down --leave`).
     ShutdownLeave,

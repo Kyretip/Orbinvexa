@@ -59,6 +59,18 @@ pub async fn execute_command(id: u64, shell: ShellType, command: String) -> E2eM
         }
     };
 
+    // ORBX-10: Scrub ALL inherited `ORBINVEXA_*` environment variables so child shells/commands
+    // can never read Hub/channel passwords, invite keys, or identity paths.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("ORBINVEXA_")
+        {
+            proc.env_remove(&key);
+        }
+    }
+
     match proc.output().await {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

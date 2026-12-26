@@ -5,14 +5,208 @@
 //! file/hex buffers scrubbed from RAM via `zeroize`.
 
 use crypto::IdentityKeyPair;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 use crate::domain::TlsPinMode;
 use crate::error::ClientError;
 
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Environment variable overriding the default Controller Ed25519 identity key path.
 pub const IDENTITY_KEY_ENV: &str = "ORBINVEXA_IDENTITY_KEY";
+
+/// Returns a user-scoped fallback runtime directory inside `std::env::temp_dir()` so shared temp
+/// folders cannot be pre-squatted by another user (`ORBX-09`).
+pub(crate) fn user_scoped_temp_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("orbinvexa-uid-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME")
+            .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+        let sanitized: String = user
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        std::env::temp_dir().join(format!("orbinvexa-{sanitized}"))
+    }
+}
+
+/// Atomically writes secret material (`daemon.json`, `controller_identity.key`) without TOCTOU
+/// permission windows (`0600` from creation on Unix, symlink rejection, `0x00` cleanup on failure)
+/// (`ORBX-09`).
+pub(crate) fn write_secret_file_atomic(path: &Path, secret_bytes: &[u8]) -> Result<(), ClientError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ClientError::PolicyViolation(format!(
+            "refusing to write secret file through symlink destination: {}",
+            path.display()
+        )));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_secret_parent_dir(parent)?;
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "secret".to_string());
+    let tmp_name = format!(".{file_name}.{}.{nanos}.{seq}.tmp", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(&tmp_path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io(err));
+        }
+    }
+
+    if let Err(err) = file.write_all(secret_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = secure_purge_file_bytes(&tmp_path);
+        return Err(ClientError::Io(err));
+    }
+    drop(file);
+
+    // Re-verify destination is not a symlink immediately before rename.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = secure_purge_file_bytes(&tmp_path);
+        return Err(ClientError::PolicyViolation(format!(
+            "refusing to replace symlink destination with secret file: {}",
+            path.display()
+        )));
+    }
+
+    if let Err(_err) = std::fs::rename(&tmp_path, path) {
+        let _ = secure_purge_file_bytes(path);
+        if let Err(retry_err) = std::fs::rename(&tmp_path, path) {
+            let _ = secure_purge_file_bytes(&tmp_path);
+            return Err(ClientError::Io(retry_err));
+        }
+    }
+
+    Ok(())
+}
+
+/// Overwrites a secret file on disk with `0x00` bytes and deletes it (`ORBX-09`).
+pub(crate) fn secure_purge_file_bytes(path: &Path) -> Result<bool, ClientError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(ClientError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ClientError::PolicyViolation(format!(
+            "refusing to purge symlink path: {}",
+            path.display()
+        )));
+    }
+
+    let len = (meta.len() as usize).clamp(64, 64 * 1024);
+    if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+        let zeros = vec![0u8; len];
+        let _ = f.write_all(&zeros);
+        let _ = f.sync_all();
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+fn ensure_secret_parent_dir(parent: &Path) -> Result<(), ClientError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let created = if !parent.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+            true
+        } else {
+            false
+        };
+
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() {
+            return Err(ClientError::PolicyViolation(format!(
+                "refusing to store secrets under symlink directory: {}",
+                parent.display()
+            )));
+        }
+
+        let current_uid = unsafe { libc::geteuid() };
+        let temp_dir = std::env::temp_dir();
+        let is_tmp_child = parent.starts_with(&temp_dir) || parent.starts_with("/tmp");
+        let is_shared_tmp_root = parent == temp_dir || parent == Path::new("/tmp");
+
+        if is_tmp_child && !is_shared_tmp_root && meta.uid() != current_uid {
+            return Err(ClientError::PolicyViolation(format!(
+                "refusing to write secrets into untrusted temp directory owned by uid {}: {}",
+                meta.uid(),
+                parent.display()
+            )));
+        }
+
+        let dir_name_is_orbinvexa = parent
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("orbinvexa"));
+        if (created || dir_name_is_orbinvexa) && !is_shared_tmp_root && meta.uid() == current_uid {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ClientError::PolicyViolation(format!(
+                "refusing to store secrets under symlink directory: {}",
+                parent.display()
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Resolves the Controller Ed25519 key file path:
 /// `explicit --identity-key > ORBINVEXA_IDENTITY_KEY > OS user local app/state directory`.
@@ -47,9 +241,7 @@ pub fn resolve_identity_key_path(explicit: Option<&Path>) -> PathBuf {
                 .join("orbinvexa")
                 .join("controller_identity.key");
         }
-        std::env::temp_dir()
-            .join("orbinvexa")
-            .join("controller_identity.key")
+        user_scoped_temp_dir().join("controller_identity.key")
     }
 
     #[cfg(not(windows))]
@@ -77,14 +269,12 @@ pub fn resolve_identity_key_path(explicit: Option<&Path>) -> PathBuf {
                 .join("orbinvexa")
                 .join("controller_identity.key");
         }
-        std::env::temp_dir()
-            .join("orbinvexa")
-            .join("controller_identity.key")
+        user_scoped_temp_dir().join("controller_identity.key")
     }
 }
 
 /// Loads an existing Ed25519 [`IdentityKeyPair`] from `path`, or generates and persists a new one
-/// atomically on first run (`0600` permissions on Unix).
+/// atomically on first run (`0600` permissions from creation on Unix, `ORBX-09`).
 pub fn load_or_create_identity_key(path: &Path) -> Result<IdentityKeyPair, ClientError> {
     if path.exists() {
         let mut raw = std::fs::read(path)?;
@@ -95,37 +285,11 @@ pub fn load_or_create_identity_key(path: &Path) -> Result<IdentityKeyPair, Clien
     }
 
     let keypair = IdentityKeyPair::generate();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-
     let secret = keypair.secret_bytes();
     let mut hex = encode_hex_32(&secret);
-    let tmp_path = path.with_extension(format!("key.tmp.{}", std::process::id()));
-    let write_res = std::fs::write(&tmp_path, hex.as_bytes());
+    let write_res = write_secret_file_atomic(path, hex.as_bytes());
     hex.zeroize();
     write_res?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    if let Err(_err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(path);
-        if let Err(retry_err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ClientError::Io(retry_err));
-        }
-    }
 
     Ok(keypair)
 }
@@ -143,33 +307,25 @@ pub fn generate_ephemeral_identity_key() -> IdentityKeyPair {
 ///
 /// Returns `Ok(true)` if the file existed and was purged, or `Ok(false)` if no file was present.
 pub fn secure_purge_identity_key(path: &Path) -> Result<bool, ClientError> {
-    use std::io::Write;
-
-    if !path.exists() {
-        return Ok(false);
-    }
-
-    let len = std::fs::metadata(path)
-        .map(|m| (m.len() as usize).clamp(64, 4096))
-        .unwrap_or(64);
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
-        let zeros = vec![0u8; len];
-        let _ = f.write_all(&zeros);
-        let _ = f.sync_all();
-    }
-    std::fs::remove_file(path)?;
-    Ok(true)
+    secure_purge_file_bytes(path)
 }
 
-/// Extracts canonical 32-byte Hub TLS pin digest used to bind `HandshakeInitV2` / `HandshakeAckV2`.
+/// Extracts the canonical 32-byte Hub TLS leaf certificate **SHA-256** digest used to bind
+/// `HandshakeInitV2`, `HandshakeAckV2`, HKDF channel secrets, and 64-bit Connection SAS (`ORBX-07`).
+///
+/// Always prefers the active QUIC/TLS leaf certificate's SHA-256 digest (`peer_cert_sha256_hex`)
+/// so mixed `--pin-sha256`, `--pin-blake3`, and `--insecure` peers connecting to the same Hub
+/// compute identical canonical pin bytes.
 pub fn resolve_hub_pin_bytes(pin_mode: &TlsPinMode, peer_cert_sha256_hex: Option<&str>) -> [u8; 32] {
+    if let Some(cert_sha256) = peer_cert_sha256_hex
+        && let Some(bytes) = decode_hex_32(cert_sha256)
+    {
+        return bytes;
+    }
+
     match pin_mode {
-        TlsPinMode::Sha256Fingerprint(fp) | TlsPinMode::Blake3Fingerprint(fp) => {
-            decode_hex_32(fp).unwrap_or([0u8; 32])
-        }
-        TlsPinMode::InsecureSkipVerify => peer_cert_sha256_hex
-            .and_then(decode_hex_32)
-            .unwrap_or([0u8; 32]),
+        TlsPinMode::Sha256Fingerprint(fp) => decode_hex_32(fp).unwrap_or([0u8; 32]),
+        TlsPinMode::Blake3Fingerprint(_) | TlsPinMode::InsecureSkipVerify => [0u8; 32],
     }
 }
 

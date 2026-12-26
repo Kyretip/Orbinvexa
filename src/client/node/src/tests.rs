@@ -207,6 +207,9 @@ async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
                 allow_unpinned_controller: false,
                 ttl: Some(Duration::from_millis(180)),
                 idle_timeout: Some(Duration::from_secs(60)),
+                max_transfer_bytes: 0,
+                root_dir: None,
+                handshake_timeout: None,
             },
             rx1,
         ),
@@ -235,6 +238,9 @@ async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
                 allow_unpinned_controller: false,
                 ttl: Some(Duration::from_secs(60)),
                 idle_timeout: Some(Duration::from_millis(180)),
+                max_transfer_bytes: 0,
+                root_dir: None,
+                handshake_timeout: None,
             },
             rx2,
         ),
@@ -244,4 +250,293 @@ async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
     .expect("clean idle exit");
     assert_eq!(reason_idle, NodeExitReason::IdleTimeout);
     assert!(transport_idle.closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn orbx08_node_fs_ops_enforce_root_dir_confinement() {
+    use crate::fs_ops::{handle_fs_list_in_root, handle_fs_read_in_root, handle_fs_write_in_root};
+
+    let base = std::env::temp_dir().join(format!("orbinvexa_orbx08_fs_{}", std::process::id()));
+    let jail = base.join("sandbox");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&jail).expect("mkdir jail");
+    let outside = base.join("secret.txt");
+    std::fs::write(&outside, b"OUTSIDE_SECRET").expect("write outside");
+
+    // 1. Inside `--root-dir` write/read/ls succeed.
+    assert!(matches!(
+        handle_fs_write_in_root(1, "nested/ok.txt", b"inside-ok", false, Some(&jail)),
+        E2eMsg::FsWriteResponse { bytes_written: 9, .. }
+    ));
+    assert!(matches!(
+        handle_fs_read_in_root(2, "nested/ok.txt", 0, 1024, Some(&jail)),
+        E2eMsg::FsReadResponse { ref data, eof: true, .. } if data == b"inside-ok"
+    ));
+    assert!(matches!(
+        handle_fs_list_in_root(3, "nested", Some(&jail)),
+        E2eMsg::FsListResponse { ref entries, .. } if entries.iter().any(|e| e.name == "ok.txt")
+    ));
+
+    // 2. `../` escape and absolute path outside `--root-dir` are rejected with PolicyViolation.
+    assert!(matches!(
+        handle_fs_read_in_root(4, "../secret.txt", 0, 1024, Some(&jail)),
+        E2eMsg::Error { code: ErrorCode::PolicyViolation, .. }
+    ));
+    assert!(matches!(
+        handle_fs_write_in_root(5, "../escaped.txt", b"evil", false, Some(&jail)),
+        E2eMsg::Error { code: ErrorCode::PolicyViolation, .. }
+    ));
+    assert!(matches!(
+        handle_fs_read_in_root(6, &outside.to_string_lossy(), 0, 1024, Some(&jail)),
+        E2eMsg::Error { code: ErrorCode::PolicyViolation, .. }
+    ));
+    assert!(matches!(
+        handle_fs_list_in_root(7, "..", Some(&jail)),
+        E2eMsg::Error { code: ErrorCode::PolicyViolation, .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn orbx10_node_exec_scrubs_all_orbinvexa_env_vars_from_child_process() {
+    let secret_canary = "CANARY_SECRET_ORBX10_NEVER_LEAK";
+    // SAFETY: Isolated unit-test env setup for child process inheritance verification.
+    unsafe {
+        std::env::set_var("ORBINVEXA_CHANNEL_PASSWORD", secret_canary);
+        std::env::set_var("ORBINVEXA_KEY", "orbx_canary_key");
+    }
+
+    #[cfg(windows)]
+    let resp = execute_command(
+        10,
+        ShellType::Cmd,
+        "echo PW=%ORBINVEXA_CHANNEL_PASSWORD% KEY=%ORBINVEXA_KEY%".to_string(),
+    )
+    .await;
+    #[cfg(not(windows))]
+    let resp = execute_command(
+        10,
+        ShellType::Sh,
+        "printf 'PW=%s KEY=%s' \"$ORBINVEXA_CHANNEL_PASSWORD\" \"$ORBINVEXA_KEY\"".to_string(),
+    )
+    .await;
+
+    unsafe {
+        std::env::remove_var("ORBINVEXA_CHANNEL_PASSWORD");
+        std::env::remove_var("ORBINVEXA_KEY");
+    }
+
+    match resp {
+        E2eMsg::ExecResponse {
+            stdout, exit_code, ..
+        } => {
+            assert_eq!(exit_code, 0);
+            assert!(
+                !stdout.contains(secret_canary),
+                "child command MUST NOT see ORBINVEXA_CHANNEL_PASSWORD, got: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("orbx_canary_key"),
+                "child command MUST NOT see ORBINVEXA_KEY, got: {stdout:?}"
+            );
+        }
+        other => panic!("expected ExecResponse, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn orbx11_preauth_unauthenticated_streams_do_not_reset_idle_timeout_and_stalled_handshake_times_out() {
+    use crypto::IdentityKeyPair;
+    use orbinvexa_client_core::ports::BoxFuture;
+    use orbinvexa_client_core::{
+        ClientError, E2eStreamSession, HandshakeContext, HubEndpointConfig, IncomingRelayStream,
+        RelayStream, TlsPinMode, TransportPort,
+    };
+    use proto::{ControlMsg, NicknamePolicy, PeerId, StreamType};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::{Mutex, mpsc, watch};
+
+    use crate::runtime::{NodeConfig, NodeExitReason, run_node_with_transport};
+
+    struct RelayMockTransport {
+        ctrl_rx: Mutex<mpsc::UnboundedReceiver<ControlMsg>>,
+        ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+        relay_rx: Mutex<mpsc::UnboundedReceiver<IncomingRelayStream>>,
+        relay_tx: mpsc::UnboundedSender<IncomingRelayStream>,
+        closed: AtomicBool,
+    }
+
+    impl RelayMockTransport {
+        fn new() -> Arc<Self> {
+            let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+            let _ = ctrl_tx.send(ControlMsg::ServerCapabilities {
+                protocol_version: proto::PROTOCOL_VERSION,
+                nickname_policy: NicknamePolicy::Blind,
+                idle_session_timeout_secs: None,
+                evict_idle_under_pressure: true,
+            });
+            Arc::new(Self {
+                ctrl_rx: Mutex::new(ctrl_rx),
+                ctrl_tx,
+                relay_rx: Mutex::new(relay_rx),
+                relay_tx,
+                closed: AtomicBool::new(false),
+            })
+        }
+
+        fn inject_stream(&self, source_peer_id: PeerId, stream_type: StreamType) -> RelayStream {
+            let (a_w, a_r) = tokio::io::duplex(64 * 1024);
+            let (b_w, b_r) = tokio::io::duplex(64 * 1024);
+            let _ = self.relay_tx.send(IncomingRelayStream {
+                source_peer_id,
+                stream_type,
+                stream: RelayStream::new(b_w, a_r),
+            });
+            RelayStream::new(a_w, b_r)
+        }
+    }
+
+    impl TransportPort for RelayMockTransport {
+        fn send_control(&self, msg: ControlMsg) -> BoxFuture<'_, Result<(), ClientError>> {
+            Box::pin(async move {
+                if let ControlMsg::JoinChannel { channel_id, role, .. } = msg {
+                    let _ = self.ctrl_tx.send(ControlMsg::PeerJoined {
+                        channel_id,
+                        peer_id: 2,
+                        role,
+                        nickname: None,
+                    });
+                }
+                Ok(())
+            })
+        }
+        fn recv_control(&self) -> BoxFuture<'_, Result<Option<ControlMsg>, ClientError>> {
+            Box::pin(async move { Ok(self.ctrl_rx.lock().await.recv().await) })
+        }
+        fn open_relay_stream(
+            &self,
+            _target: PeerId,
+            _stream_type: StreamType,
+        ) -> BoxFuture<'_, Result<RelayStream, ClientError>> {
+            Box::pin(async { Err(ClientError::Transport("unused".to_string())) })
+        }
+        fn accept_relay_stream(
+            &self,
+        ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>> {
+            Box::pin(async move { Ok(self.relay_rx.lock().await.recv().await) })
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let legit_ctrl = IdentityKeyPair::generate();
+    let rogue_ctrl = IdentityKeyPair::generate();
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::InsecureSkipVerify,
+        None,
+    );
+
+    // 1. Spamming unauthorized handshakes every 60ms MUST NOT reset a 250ms --idle-timeout!
+    let t_idle = RelayMockTransport::new();
+    let t_idle_spam = Arc::clone(&t_idle);
+    let (_sh_tx, sh_rx) = watch::channel(false);
+
+    let spammer = tokio::spawn(async move {
+        let ctx_bad = HandshakeContext {
+            channel_id: "ch_orbx11".to_string(),
+            hub_pin_bytes: [0u8; 32],
+            self_peer_id: PeerId::new(9),
+            e2e_psk: None,
+        };
+        for _ in 0..8 {
+            let s = t_idle_spam.inject_stream(PeerId::new(9), StreamType::Command);
+            let _ = E2eStreamSession::connect_initiator_authenticated(
+                PeerId::new(2),
+                StreamType::Command,
+                s,
+                &ctx_bad,
+                &rogue_ctrl,
+                None,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+    });
+
+    let reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_node_with_transport(
+            Arc::clone(&t_idle) as Arc<dyn TransportPort>,
+            NodeConfig {
+                endpoint: endpoint.clone(),
+                channel_id: "ch_orbx11".to_string(),
+                channel_password: None,
+                chunk_size: 65_536,
+                node_name: Some("idle-guard".to_string()),
+                expected_controller_key: Some(legit_ctrl.public_key()),
+                node_identity: None,
+                allow_unpinned_controller: false,
+                ttl: Some(Duration::from_secs(60)),
+                idle_timeout: Some(Duration::from_millis(250)),
+                max_transfer_bytes: 0,
+                root_dir: None,
+                handshake_timeout: Some(Duration::from_millis(120)),
+            },
+            sh_rx,
+        ),
+    )
+    .await
+    .expect("node MUST exit via idle_timeout despite unauthorized handshake spam")
+    .expect("clean exit");
+    spammer.abort();
+    assert_eq!(reason, NodeExitReason::IdleTimeout);
+
+    // 2. A half-open stalled stream that sends zero handshake bytes MUST time out and drop promptly!
+    let t_stall = RelayMockTransport::new();
+    let (sh_tx2, sh_rx2) = watch::channel(false);
+    let node_handle = tokio::spawn(run_node_with_transport(
+        Arc::clone(&t_stall) as Arc<dyn TransportPort>,
+        NodeConfig {
+            endpoint,
+            channel_id: "ch_orbx11_stall".to_string(),
+            channel_password: None,
+            chunk_size: 65_536,
+            node_name: None,
+            expected_controller_key: Some(legit_ctrl.public_key()),
+            node_identity: None,
+            allow_unpinned_controller: false,
+            ttl: Some(Duration::from_secs(60)),
+            idle_timeout: Some(Duration::from_secs(60)),
+            max_transfer_bytes: 0,
+            root_dir: None,
+            handshake_timeout: Some(Duration::from_millis(120)),
+        },
+        sh_rx2,
+    ));
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut stalled_client = t_stall.inject_stream(PeerId::new(1), StreamType::Command);
+    // Client writes NOTHING; Node's handshake timeout (120ms) must close the stream!
+    let mut buf = [0u8; 16];
+    let eof_res = tokio::time::timeout(
+        Duration::from_millis(800),
+        stalled_client.recv.read(&mut buf),
+    )
+    .await
+    .expect("stalled handshake must be evicted by handshake_timeout")
+    .expect("read eof");
+    assert_eq!(eof_res, 0, "node must close stalled handshake stream on timeout");
+
+    let _ = sh_tx2.send(true);
+    let exit = node_handle.await.expect("join").expect("clean shutdown");
+    assert_eq!(exit, NodeExitReason::ShutdownSignal);
 }

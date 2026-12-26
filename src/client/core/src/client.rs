@@ -13,8 +13,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::HubRelayTransport;
 use crate::domain::{
-    ChannelHandle, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult, HubEndpointConfig,
-    ServerCapabilitiesInfo, TransferReport,
+    ChannelHandle, DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_SIZE, ExecResult,
+    HubEndpointConfig, ServerCapabilitiesInfo, TlsPinMode, TransferReport,
 };
 use crate::error::ClientError;
 use crate::identity_store::resolve_hub_pin_bytes;
@@ -37,10 +37,14 @@ pub struct OrbinvexaClient {
     local_nickname: Option<String>,
     channel: Option<ChannelHandle>,
     chunk_size: usize,
+    max_transfer_bytes: u64,
     controller_identity: Arc<IdentityKeyPair>,
+    expected_node_key: Option<IdentityPublicKey>,
     hub_pin_bytes: [u8; 32],
+    channel_e2e_psk: Option<Zeroizing<[u8; 32]>>,
     use_authenticated_handshake: bool,
     pinned_node_keys: HashMap<PeerId, IdentityPublicKey>,
+    verified_nicknames: HashMap<String, IdentityPublicKey>,
     peer_sas: HashMap<PeerId, String>,
     command_sessions: HashMap<PeerId, E2eStreamSession>,
     next_req_id: AtomicU64,
@@ -58,6 +62,8 @@ impl OrbinvexaClient {
             &config.tls_pin,
             transport.peer_cert_sha256_hex().as_deref(),
         );
+        client.expected_node_key = config.expected_node_key;
+        client.max_transfer_bytes = config.max_transfer_bytes.max(1);
         if let Some(id) = config.controller_identity.clone() {
             client.controller_identity = id;
         }
@@ -75,16 +81,24 @@ impl OrbinvexaClient {
 
     /// Constructs an `OrbinvexaClient` backed by any Hexagonal [`TransportPort`].
     pub fn with_transport(transport: Arc<dyn TransportPort>) -> Self {
+        let hub_pin_bytes = resolve_hub_pin_bytes(
+            &TlsPinMode::InsecureSkipVerify,
+            transport.peer_cert_sha256_hex().as_deref(),
+        );
         Self {
             transport,
             capabilities: None,
             local_nickname: None,
             channel: None,
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             controller_identity: Arc::new(IdentityKeyPair::generate()),
-            hub_pin_bytes: [0u8; 32],
+            expected_node_key: None,
+            hub_pin_bytes,
+            channel_e2e_psk: None,
             use_authenticated_handshake: true,
             pinned_node_keys: HashMap::new(),
+            verified_nicknames: HashMap::new(),
             peer_sas: HashMap::new(),
             command_sessions: HashMap::new(),
             next_req_id: AtomicU64::new(1),
@@ -94,6 +108,16 @@ impl OrbinvexaClient {
     /// Overrides the Controller Ed25519 identity keypair used for `HandshakeInitV2`.
     pub fn set_controller_identity(&mut self, identity: Arc<IdentityKeyPair>) {
         self.controller_identity = identity;
+    }
+
+    /// Pins an explicit expected Node Ed25519 public key (`--node-pubkey`, `ORBX-01`).
+    pub fn set_expected_node_key(&mut self, node_key: Option<IdentityPublicKey>) {
+        self.expected_node_key = node_key;
+    }
+
+    /// Overrides the maximum allowed file transfer size in bytes (`ORBX-08`).
+    pub fn set_max_transfer_bytes(&mut self, max_bytes: u64) {
+        self.max_transfer_bytes = max_bytes.max(1);
     }
 
     /// Returns this Controller's Ed25519 public key.
@@ -107,12 +131,24 @@ impl OrbinvexaClient {
         self.hub_pin_bytes = pin_bytes;
     }
 
+    /// Returns the canonical 32-byte Hub TLS leaf certificate SHA-256 pin bytes.
+    #[inline]
+    pub const fn hub_pin_bytes(&self) -> [u8; 32] {
+        self.hub_pin_bytes
+    }
+
+    /// Returns the domain-separated E2E channel PSK derived for the active channel, if any.
+    #[inline]
+    pub fn channel_e2e_psk(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.channel_e2e_psk.clone()
+    }
+
     /// Enables or disables legacy unsigned handshake fallback (`--allow-unpinned-controller`).
     pub fn set_legacy_unpinned_handshake(&mut self, legacy: bool) {
         self.use_authenticated_handshake = !legacy;
     }
 
-    /// Returns the verified 48-bit Connection SAS (`XXXX-XXXX-XXXX`) for `peer_id`, if authenticated.
+    /// Returns the verified 64-bit Connection SAS (`XXXX-XXXX-XXXX-XXXX`) for `peer_id`, if authenticated.
     pub fn peer_sas(&self, peer_id: PeerId) -> Option<&str> {
         self.peer_sas.get(&peer_id).map(String::as_str)
     }
@@ -248,6 +284,10 @@ impl OrbinvexaClient {
 
     /// Allocates a new blind-relay channel on the Hub (`PeerRole::Host`) using `CreateChannelV2`
     /// with optional `requested_ttl_secs`, returning the opaque `owner_token` and Hub-enforced TTL.
+    ///
+    /// When `password` is `Some`, derives domain-separated `hub_join_secret` and `e2e_psk` via
+    /// `HKDF-SHA256` bound to canonical `hub_pin_bytes` (`ORBX-01`): only `hub_join_secret` is sent
+    /// to the Hub while `e2e_psk` stays strictly in RAM.
     pub async fn create_channel_with_ttl(
         &mut self,
         mut password: Option<String>,
@@ -261,17 +301,31 @@ impl OrbinvexaClient {
             chunk_size
         };
 
-        self.transport
+        let (mut hub_password, derived_psk) = match password.as_mut() {
+            Some(raw_pw) => {
+                let derived = crypto::derive_channel_secrets(raw_pw, &self.hub_pin_bytes)?;
+                raw_pw.zeroize();
+                (
+                    Some(derived.hub_join_secret.as_str().to_string()),
+                    Some(derived.e2e_psk),
+                )
+            }
+            None => (None, None),
+        };
+
+        let send_res = self
+            .transport
             .send_control(ControlMsg::CreateChannelV2 {
-                password: password.clone(),
+                password: hub_password.clone(),
                 max_peers,
                 chunk_size: req_chunk,
                 requested_ttl_secs,
             })
-            .await?;
-        if let Some(ref mut p) = password {
+            .await;
+        if let Some(ref mut p) = hub_password {
             p.zeroize();
         }
+        send_res?;
 
         match self.transport.recv_control().await? {
             Some(ControlMsg::ChannelCreatedV2 {
@@ -283,6 +337,7 @@ impl OrbinvexaClient {
                 effective_ttl_secs,
             }) => {
                 self.chunk_size = (chunk_size as usize).max(1024);
+                self.channel_e2e_psk = derived_psk.clone();
                 let token_wrapped = Zeroizing::new(owner_token);
                 owner_token.zeroize();
                 let handle = ChannelHandle {
@@ -294,6 +349,7 @@ impl OrbinvexaClient {
                     peer_nicknames: HashMap::new(),
                     owner_token: Some(token_wrapped),
                     effective_ttl_secs,
+                    e2e_psk: derived_psk,
                 };
                 self.channel = Some(handle.clone());
                 Ok(handle)
@@ -305,6 +361,7 @@ impl OrbinvexaClient {
                 chunk_size,
             }) => {
                 self.chunk_size = (chunk_size as usize).max(1024);
+                self.channel_e2e_psk = derived_psk.clone();
                 let handle = ChannelHandle {
                     channel_id,
                     self_peer_id: PeerId::new(peer_id),
@@ -314,6 +371,7 @@ impl OrbinvexaClient {
                     peer_nicknames: HashMap::new(),
                     owner_token: None,
                     effective_ttl_secs: None,
+                    e2e_psk: derived_psk,
                 };
                 self.channel = Some(handle.clone());
                 Ok(handle)
@@ -383,7 +441,11 @@ impl OrbinvexaClient {
 
     /// Joins an existing Hub channel with the specified `role` and optional `password`.
     ///
-    /// Zero-trust guarantee: under `NicknamePolicy::Blind`, `nickname` on the wire is ALWAYS `None`.
+    /// Zero-trust guarantees:
+    /// - Under `NicknamePolicy::Blind`, `nickname` on the wire is ALWAYS `None`.
+    /// - When `password` is `Some`, derives domain-separated `hub_join_secret` and `e2e_psk`
+    ///   (`ORBX-01`); raw password is never sent to the Hub.
+    /// - Hub-reported `PeerJoined.nickname` is never trusted for target resolution (`ORBX-02`).
     pub async fn join_channel(
         &mut self,
         channel_id: String,
@@ -395,20 +457,36 @@ impl OrbinvexaClient {
             NicknamePolicy::HubVisible => self.local_nickname.clone(),
         };
 
-        self.transport
+        let (mut hub_password, derived_psk) = match password.as_mut() {
+            Some(raw_pw) => {
+                let derived = crypto::derive_channel_secrets(raw_pw, &self.hub_pin_bytes)?;
+                raw_pw.zeroize();
+                (
+                    Some(derived.hub_join_secret.as_str().to_string()),
+                    Some(derived.e2e_psk),
+                )
+            }
+            None => (None, None),
+        };
+
+        let send_res = self
+            .transport
             .send_control(ControlMsg::JoinChannel {
                 channel_id: channel_id.clone(),
-                password: password.clone(),
+                password: hub_password.clone(),
                 role,
                 nickname: wire_nickname,
             })
-            .await?;
-        if let Some(ref mut p) = password {
+            .await;
+        if let Some(ref mut p) = hub_password {
             p.zeroize();
         }
+        send_res?;
 
         let mut known_peers: Vec<(PeerId, PeerRole)> = Vec::new();
-        let mut peer_nicknames: HashMap<PeerId, String> = HashMap::new();
+        // ORBX-02: never trust Hub-reported plaintext nicknames for target routing;
+        // peer_nicknames is populated exclusively via authenticated E2E PeerProfile exchanges.
+        let peer_nicknames: HashMap<PeerId, String> = HashMap::new();
 
         // Hub emits PeerJoined for pre-existing peers (sorted ascending by PeerId),
         // followed by our own PeerJoined reply last.
@@ -418,12 +496,9 @@ impl OrbinvexaClient {
                     channel_id: ch,
                     peer_id,
                     role: joined_role,
-                    nickname,
+                    ..
                 }) => {
                     let pid = PeerId::new(peer_id);
-                    if let Some(nick) = nickname {
-                        peer_nicknames.insert(pid, nick);
-                    }
                     if ch == channel_id && joined_role == role {
                         let mut final_self = pid;
                         while let Ok(Ok(Some(msg))) = tokio::time::timeout(
@@ -436,13 +511,9 @@ impl OrbinvexaClient {
                                 ControlMsg::PeerJoined {
                                     peer_id: next_id,
                                     role: next_role,
-                                    nickname: next_nick,
                                     ..
                                 } => {
                                     let next_pid = PeerId::new(next_id);
-                                    if let Some(nick) = next_nick {
-                                        peer_nicknames.insert(next_pid, nick);
-                                    }
                                     if next_role == role {
                                         if known_peers.iter().all(|(id, _)| *id != final_self) {
                                             known_peers.push((final_self, joined_role));
@@ -455,14 +526,13 @@ impl OrbinvexaClient {
                                 ControlMsg::PeerDisconnected { peer_id: disc_id, .. } => {
                                     let disc_pid = PeerId::new(disc_id);
                                     known_peers.retain(|(id, _)| *id != disc_pid);
-                                    peer_nicknames.remove(&disc_pid);
                                 }
                                 _ => {}
                             }
                         }
 
                         known_peers.retain(|(id, _)| *id != final_self);
-                        peer_nicknames.remove(&final_self);
+                        self.channel_e2e_psk = derived_psk.clone();
                         let handle = ChannelHandle {
                             channel_id,
                             self_peer_id: final_self,
@@ -472,6 +542,7 @@ impl OrbinvexaClient {
                             peer_nicknames,
                             owner_token: None,
                             effective_ttl_secs: None,
+                            e2e_psk: derived_psk,
                         };
                         self.channel = Some(handle.clone());
                         return Ok(handle);
@@ -482,7 +553,6 @@ impl OrbinvexaClient {
                 Some(ControlMsg::PeerDisconnected { peer_id: disc_id, .. }) => {
                     let disc_pid = PeerId::new(disc_id);
                     known_peers.retain(|(id, _)| *id != disc_pid);
-                    peer_nicknames.remove(&disc_pid);
                 }
                 Some(ControlMsg::Error { code, msg }) => {
                     return Err(ClientError::Remote { code, msg });
@@ -519,17 +589,13 @@ impl OrbinvexaClient {
                 Ok(Ok(Some(ControlMsg::PeerJoined {
                     peer_id,
                     role,
-                    nickname,
                     ..
                 }))) => {
                     let pid = PeerId::new(peer_id);
-                    if let Some(ch) = &mut self.channel {
-                        if ch.known_peers.iter().all(|(id, _)| *id != pid) {
-                            ch.known_peers.push((pid, role));
-                        }
-                        if let Some(nick) = nickname {
-                            ch.peer_nicknames.insert(pid, nick);
-                        }
+                    if let Some(ch) = &mut self.channel
+                        && ch.known_peers.iter().all(|(id, _)| *id != pid)
+                    {
+                        ch.known_peers.push((pid, role));
                     }
                     if role == expected_role {
                         return Ok(pid);
@@ -558,20 +624,34 @@ impl OrbinvexaClient {
     }
 
     /// Queries a remote peer's encrypted [`E2eMsg::PeerProfile`] over a Double Ratchet `Command`
-    /// stream so nicknames are discovered end-to-end without the Hub ever observing them.
+    /// stream so nicknames are always cryptographically authenticated end-to-end (`ORBX-01`, `ORBX-02`).
     pub async fn query_peer_profile(&mut self, target: PeerId) -> Result<Option<String>, ClientError> {
         let local = self.local_nickname.clone().unwrap_or_default();
-        let session = self.ensure_command_session(target).await?;
-        session
-            .send_msg(&E2eMsg::PeerProfile { nickname: local })
-            .await?;
+        let (reply, remote_identity) = {
+            let session = self.ensure_command_session(target).await?;
+            session
+                .send_msg(&E2eMsg::PeerProfile { nickname: local })
+                .await?;
+            let reply = session.recv_msg().await?;
+            (reply, session.remote_identity())
+        };
 
-        match session.recv_msg().await? {
+        match reply {
             Some(E2eMsg::PeerProfile { nickname }) => {
                 let cleaned = nickname.trim().to_string();
                 if cleaned.is_empty() {
                     Ok(None)
                 } else {
+                    if let Some(node_pk) = remote_identity {
+                        if let Some(existing_pk) = self.verified_nicknames.get(&cleaned)
+                            && !existing_pk.ct_eq(&node_pk)
+                        {
+                            return Err(ClientError::PolicyViolation(format!(
+                                "nickname shadowing detected: peer {target} claimed verified nickname '{cleaned}' with a different Node Ed25519 identity key"
+                            )));
+                        }
+                        self.verified_nicknames.entry(cleaned.clone()).or_insert(node_pk);
+                    }
                     if let Some(ch) = &mut self.channel {
                         ch.peer_nicknames.insert(target, cleaned.clone());
                     }
@@ -588,10 +668,9 @@ impl OrbinvexaClient {
         }
     }
 
-    /// Resolves a target `PeerRole::Node` by its `--name` nickname:
-    /// - Under `hub_visible`, matches Hub-reported nicknames immediately.
-    /// - Under `blind` (default), probes candidate Node peers over encrypted E2E Double Ratchet
-    ///   `PeerProfile` exchanges so the Hub never sees the nickname.
+    /// Resolves a target `PeerRole::Node` by its `--name` nickname via authenticated E2E
+    /// `PeerProfile` verification (even under `hub_visible`, Hub-reported `PeerJoined.nickname`
+    /// is never trusted — `ORBX-02`).
     pub async fn resolve_node_by_name(
         &mut self,
         expected_name: &str,
@@ -604,7 +683,7 @@ impl OrbinvexaClient {
             ));
         }
 
-        // 1. Check already-known nicknames (from HubVisible or previous E2E probes), newest PeerId first.
+        // 1. Check already E2E-verified nicknames, newest PeerId first.
         if let Some(pid) = self.find_cached_node_by_name(target_name) {
             return Ok(pid);
         }
@@ -626,14 +705,14 @@ impl OrbinvexaClient {
             .unwrap_or_default();
 
         for pid in candidates {
-            if let Ok(Some(nick)) = self.query_peer_profile(pid).await
-                && nick == target_name
-            {
-                return Ok(pid);
+            match self.query_peer_profile(pid).await {
+                Ok(Some(nick)) if nick == target_name => return Ok(pid),
+                Err(err @ ClientError::PolicyViolation(_)) => return Err(err),
+                _ => {}
             }
         }
 
-        // 3. Wait for newly joining Node peers up to `timeout`.
+        // 3. Wait for newly joining Node peers up to `timeout`, always verifying via E2E PeerProfile.
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -647,27 +726,19 @@ impl OrbinvexaClient {
                 Ok(Ok(Some(ControlMsg::PeerJoined {
                     peer_id,
                     role,
-                    nickname,
                     ..
                 }))) => {
                     let pid = PeerId::new(peer_id);
-                    if let Some(ch) = &mut self.channel {
-                        if ch.known_peers.iter().all(|(id, _)| *id != pid) {
-                            ch.known_peers.push((pid, role));
-                        }
-                        if let Some(ref nick) = nickname {
-                            ch.peer_nicknames.insert(pid, nick.clone());
-                        }
+                    if let Some(ch) = &mut self.channel
+                        && ch.known_peers.iter().all(|(id, _)| *id != pid)
+                    {
+                        ch.known_peers.push((pid, role));
                     }
                     if role == PeerRole::Node {
-                        if nickname.as_deref() == Some(target_name) {
-                            return Ok(pid);
-                        }
-                        if nickname.is_none()
-                            && let Ok(Some(e2e_nick)) = self.query_peer_profile(pid).await
-                            && e2e_nick == target_name
-                        {
-                            return Ok(pid);
+                        match self.query_peer_profile(pid).await {
+                            Ok(Some(e2e_nick)) if e2e_nick == target_name => return Ok(pid),
+                            Err(err @ ClientError::PolicyViolation(_)) => return Err(err),
+                            _ => {}
                         }
                     }
                 }
@@ -850,6 +921,7 @@ impl OrbinvexaClient {
             TransferOptions {
                 chunk_size: self.chunk_size,
                 allow_compression: true,
+                max_transfer_bytes: self.max_transfer_bytes,
             },
         )
         .await
@@ -888,6 +960,7 @@ impl OrbinvexaClient {
             TransferOptions {
                 chunk_size: self.chunk_size,
                 allow_compression: true,
+                max_transfer_bytes: self.max_transfer_bytes,
             },
         )
         .await
@@ -917,14 +990,16 @@ impl OrbinvexaClient {
     }
 
     fn handshake_context(&self) -> HandshakeContext {
-        let channel_id = self
+        let (channel_id, self_peer_id) = self
             .channel
             .as_ref()
-            .map(|c| c.channel_id.clone())
-            .unwrap_or_default();
+            .map(|c| (c.channel_id.clone(), c.self_peer_id))
+            .unwrap_or_else(|| (String::new(), PeerId::new(0)));
         HandshakeContext {
             channel_id,
             hub_pin_bytes: self.hub_pin_bytes,
+            self_peer_id,
+            e2e_psk: self.channel_e2e_psk.clone(),
         }
     }
 
@@ -939,7 +1014,9 @@ impl OrbinvexaClient {
             .await?;
         if self.use_authenticated_handshake {
             let ctx = self.handshake_context();
-            let pinned = self.pinned_node_keys.get(&target).copied();
+            let pinned = self
+                .expected_node_key
+                .or_else(|| self.pinned_node_keys.get(&target).copied());
             let session = E2eStreamSession::connect_initiator_authenticated(
                 target,
                 stream_type,
