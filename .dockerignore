@@ -1,0 +1,30 @@
+# Git & internal workspace metadata
+.git
+.gitignore
+rules
+
+# Docs & test suites (not needed to build orbinvexa-hub)
+documents
+test
+
+# Rust build artifacts & binaries
+**/target
+**/*.pdb
+**/*.exe
+**/*.dll
+
+# Local secrets, TLS keys/certs, runtime state & environment files
+**/*.key
+**/*.pem
+**/*.der
+**/*.p12
+**/*.pfx
+**/daemon.json
+**/*.daemon.json
+.env
+.env.*
+orbin.yaml
+.orbin
+*.log
+*.tmp
+*.temp

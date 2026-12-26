@@ -43,7 +43,9 @@ test/**/artifacts/
 .env.*
 !.env.example
 
-# Local secrets, daemon runtime state & persistent TLS keys/certs
+# Local secrets, runtime configs, daemon state & persistent TLS keys/certs
+orbin.yaml
+.orbin
 daemon.json
 *.daemon.json
 *.pem

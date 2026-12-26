@@ -1,0 +1,125 @@
+# ==============================================================================
+# Orbinvexa v0.2 Unified Configuration Template (`orbin.example.yaml`)
+# ==============================================================================
+# Copy to `orbin.yaml` (ignored by Docker and never commit secrets to git):
+#   cp orbin.example.yaml orbin.yaml
+#
+# Strict precedence order:
+#   Hub    : CLI args > ORBINVEXA_* env vars > orbin.yaml / .orbin / hub.toml > Defaults
+#   Client : CLI args > ORBINVEXA_* env vars > --key (orbx_...) > orbin.yaml / .orbin > Defaults
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Hub Server (`orbinvexa-hub`)
+# ------------------------------------------------------------------------------
+hub:
+  # Network listener (QUIC over UDP)
+  bind_ip: "0.0.0.0"
+  bind_port: 4433
+
+  # Global connection, channel, and pre-auth slot limits (Faz 13A)
+  max_total_connections: 1024
+  max_peers_per_channel: 16
+  max_channels: 1024
+  pre_auth_timeout_secs: 10
+
+  # Host master authentication (channel creation / admin actions)
+  # If `host_master_token` is omitted while `require_host_auth: true`,
+  # the Hub auto-generates a 48-char random token on startup.
+  require_host_auth: true
+  # host_master_token: "CHANGE_ME_STRONG_12_PLUS_CHARS"
+
+  # Optional Hub-wide entry password (hashed in RAM via Argon2id; >= 12 chars)
+  # Recommended for Docker: inject via `ORBINVEXA_HUB_PASSWORD` in `.env`.
+  require_hub_auth: false
+  # hub_password: "CHANGE_ME_STRONG_12_PLUS_CHARS"
+
+  # Trusted LAN mode ONLY: disables both Host Auth and Hub Auth
+  local_open: false
+
+  # Zero-Trust nickname policy: `blind` (default, Hub never sees names) | `hub_visible`
+  nickname_policy: blind
+
+  # Persistent TLS 1.3 identity (auto-generated on first boot; 0600 + O_NOFOLLOW)
+  # Keeps SHA-256 / BLAKE3 certificate pins stable across container restarts.
+  tls_cert_path: "/var/lib/orbinvexa/certs/hub-cert.pem"
+  tls_key_path: "/var/lib/orbinvexa/certs/hub-key.pem"
+  ephemeral_tls: false
+
+  # Per-IP / IPv6-/64 Token Bucket rate-limiter & silent-drop auth strike ban
+  rate_limit_capacity: 30.0
+  rate_limit_refill_per_sec: 6.0
+  rate_limit_max_auth_strikes: 5
+  rate_limit_ban_secs: 30
+
+  # Hub Armor & QoS (Faz 10A)
+  # Argon2id KDF concurrency semaphore (default: available_parallelism.clamp(1, 4).min(2))
+  max_concurrent_kdf: 2
+  # Optional aggregate Bulk stream cap in Mbps (omit for unlimited when Green)
+  # bulk_cap_mbps: 100.0
+  # Optional hard idle timeout in seconds (omit to keep idle peers connected while healthy)
+  # idle_session_timeout_secs: 1800
+  evict_idle_under_pressure: true
+
+  # Channel lifecycle & Master grace policy (Faz 12)
+  default_channel_ttl_secs: 3600       # 1 hour default when creator omits --session-ttl
+  max_channel_ttl_secs: 86400          # 24 hour upper bound (0 = allow unlimited opt-in)
+  master_grace_timeout_secs: 180       # 3 minute grace on unexpected Master drop (0 = instant close)
+  require_channel_password: false      # true = reject --no-channel-password channel creation
+
+# ------------------------------------------------------------------------------
+# 2. Controller / Operator CLI & Daemon (`orbinvexa`)
+# ------------------------------------------------------------------------------
+client:
+  # Hub QUIC endpoint and TLS SNI server name
+  hub: "127.0.0.1:4433"
+  server_name: "localhost"
+
+  # Mandatory TLS certificate pin (copy SHA-256 or BLAKE3 fingerprint from Hub startup logs)
+  # pin_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  # pin_blake3: "0000000000000000000000000000000000000000000000000000000000000000"
+  insecure: false
+
+  # Credentials (prefer ORBINVEXA_* env vars or v2 `orbx_...` invite key over storing in files)
+  # token: "CHANGE_ME_STRONG_12_PLUS_CHARS"         # env: ORBINVEXA_HOST_TOKEN
+  # hub_password: "CHANGE_ME_STRONG_12_PLUS_CHARS"  # env: ORBINVEXA_HUB_PASSWORD
+  # channel: "ch_example"                           # env: ORBINVEXA_CHANNEL
+  # password: "CHANGE_ME_STRONG_12_PLUS_CHARS"      # env: ORBINVEXA_CHANNEL_PASSWORD
+  # key: "orbx_..."                                 # env: ORBINVEXA_KEY
+
+  # Zero-Trust policy: fail closed if Hub announces `hub_visible` (default: true)
+  strict_blind: true
+
+  # Optional default target Node nickname and pinned Node Ed25519 public key (64 hex chars, Faz 13B/13C)
+  # node: "worker-01"
+  # node_pubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+
+  # Optional persistent Controller Ed25519 key path (omit for RAM-only ephemeral identity)
+  # identity_key_path: "controller_identity.key"
+
+  # Transfer & discovery tuning
+  chunk_size: 262144                   # 256 KiB per E2E transfer chunk
+  max_transfer_bytes: 17179869184      # 16 GiB hard single-file transfer cap (ORBX-08)
+  wait_secs: 10                        # Seconds to wait for Node discovery
+
+# ------------------------------------------------------------------------------
+# 3. Target Execution Agent (`orbinvexa-node`) — overlays `client:` settings
+# ------------------------------------------------------------------------------
+node:
+  # Node nickname shared strictly over E2E Double Ratchet under `blind` Hub policy
+  name: "worker-01"
+
+  # Pinned Controller Ed25519 public key (64 hex chars; auto-populated from v2 `orbx_` key)
+  # controller_pubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+
+  # Local self-protection timers (Faz 12)
+  node_ttl_secs: 3600                  # 1 hour max session lifetime (CLI: --ttl, env: ORBINVEXA_NODE_TTL_SECS)
+  node_idle_timeout_secs: 900          # 15 min idle timeout with 0 streams (CLI: --idle-timeout, env: ORBINVEXA_NODE_IDLE_TIMEOUT_SECS)
+
+  # Optional filesystem jail root directory for ls/read/write/push/pull (Faz 13B, ORBX-08)
+  # CLI: --root-dir, env: ORBINVEXA_NODE_ROOT_DIR
+  # node_root_dir: "/srv/orbinvexa-sandbox"
+
+  # Optional Node-side transfer overrides (inherits `client:` values if omitted)
+  chunk_size: 262144
+  max_transfer_bytes: 17179869184
