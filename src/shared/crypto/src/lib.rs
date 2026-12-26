@@ -24,6 +24,7 @@ pub use identity::{
     HANDSHAKE_ACK_V2_DOMAIN, HANDSHAKE_INIT_V2_DOMAIN, IdentityKeyPair, IdentityPublicKey,
     build_handshake_ack_v2_transcript, build_handshake_init_v2_transcript, derive_connection_sas,
 };
+pub use kdf::{ChannelSecretMaterial, derive_channel_secrets, kdf_initial_with_psk};
 pub use keys::{ChainKey, DhKeyPair, MessageKey, PublicKeyBytes, RootKey, SecretKeyBytes};
 pub use password::{
     Argon2idHasher, Argon2idParams, MIN_PASSWORD_LEN, PasswordHasherPort,

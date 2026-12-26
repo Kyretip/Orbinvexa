@@ -246,6 +246,7 @@ pub async fn handle_up(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_hidden_daemon_serve(
     resolved: Result<ResolvedClientSettings, ClientError>,
+    notify_target: Option<(SocketAddr, Zeroizing<String>)>,
     create_channel: bool,
     no_channel_password: bool,
     session_ttl_secs: Option<u64>,
@@ -254,7 +255,6 @@ pub async fn handle_hidden_daemon_serve(
     persist_identity: bool,
     state_file: Option<PathBuf>,
 ) -> Result<(), ClientError> {
-    let notify_target = read_boot_notify_env();
     let state_path = resolve_state_file_path(state_file.as_deref());
 
     let resolved = match resolved {
@@ -314,18 +314,22 @@ async fn wait_termination_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn read_boot_notify_env() -> Option<(SocketAddr, Zeroizing<String>)> {
+/// Reads and scrubs detached boot-notification env vars synchronously while single-threaded
+/// BEFORE starting the Tokio multi-thread runtime (`ORBX-10`).
+pub fn take_boot_notify_env_single_threaded() -> Option<(SocketAddr, Zeroizing<String>)> {
     let addr = std::env::var(BOOT_ADDR_ENV)
-        .ok()?
-        .parse::<SocketAddr>()
-        .ok()?;
-    let nonce = Zeroizing::new(std::env::var(BOOT_NONCE_ENV).ok()?);
-    // Scrub boot env vars from current process table vision where supported.
+        .ok()
+        .and_then(|s| s.parse::<SocketAddr>().ok());
+    let nonce = std::env::var(BOOT_NONCE_ENV).ok().map(Zeroizing::new);
+    // SAFETY: Called synchronously at the start of `fn main()` BEFORE any threads are spawned.
     unsafe {
         std::env::remove_var(BOOT_ADDR_ENV);
         std::env::remove_var(BOOT_NONCE_ENV);
     }
-    Some((addr, nonce))
+    match (addr, nonce) {
+        (Some(a), Some(n)) => Some((a, n)),
+        _ => None,
+    }
 }
 
 async fn notify_boot_failure(
@@ -382,6 +386,8 @@ fn spawn_detached_daemon_child(
         "ORBINVEXA_CHANNEL",
         "ORBINVEXA_CHANNEL_PASSWORD",
         "ORBINVEXA_STRICT_BLIND",
+        "ORBINVEXA_NODE_PUBKEY",
+        "ORBINVEXA_MAX_TRANSFER_BYTES",
         IDENTITY_KEY_ENV,
         DAEMON_STATE_ENV,
     ] {
@@ -429,6 +435,13 @@ fn spawn_detached_daemon_child(
     if let Some(ref ch) = resolved.channel {
         cmd.env("ORBINVEXA_CHANNEL", ch);
     }
+    if let Some(node_pk) = resolved.node_public_key {
+        cmd.env("ORBINVEXA_NODE_PUBKEY", node_pk.to_hex());
+    }
+    cmd.env(
+        "ORBINVEXA_MAX_TRANSFER_BYTES",
+        resolved.max_transfer_bytes.to_string(),
+    );
     let effective_pw = params
         .channel_password
         .as_deref()

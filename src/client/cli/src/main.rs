@@ -18,12 +18,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::daemon_cmd::{
     NO_CHANNEL_PASSWORD_NOTICE, UpParams, absolutize_local_path, execute_via_daemon, handle_down,
     handle_hidden_daemon_serve, handle_status, handle_up, make_ipc_exec,
-    resolve_controller_identity,
+    resolve_controller_identity, take_boot_notify_env_single_threaded,
 };
 use crate::output::AgentJsonOutput;
 
@@ -103,6 +103,14 @@ struct Cli {
     /// Target Node nickname (matches `--name` via E2E Double Ratchet under `blind` policy).
     #[arg(long, global = true)]
     node: Option<String>,
+
+    /// Pin an explicit expected Node Ed25519 public key (64 hex chars, `ORBX-01`).
+    #[arg(long, global = true, env = "ORBINVEXA_NODE_PUBKEY")]
+    node_pubkey: Option<String>,
+
+    /// Hard upper bound in bytes for any single file transfer (default: 16 GiB, `ORBX-08`).
+    #[arg(long, global = true, env = "ORBINVEXA_MAX_TRANSFER_BYTES")]
+    max_transfer_bytes: Option<u64>,
 
     /// Enforce strict zero-trust blind mode (now enabled by default; retained for compatibility).
     #[arg(long, global = true, default_value_t = false, env = "ORBINVEXA_STRICT_BLIND")]
@@ -338,11 +346,49 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Scrubs sensitive `ORBINVEXA_*` credentials from the process environment synchronously while
+/// single-threaded BEFORE starting the multi-threaded Tokio runtime (`ORBX-10`).
+fn scrub_secret_env_single_threaded() {
+    // SAFETY: Executed at the very start of synchronous `fn main()` before spawning any threads.
+    unsafe {
+        for var in [
+            "ORBINVEXA_HOST_TOKEN",
+            "ORBINVEXA_HUB_PASSWORD",
+            "ORBINVEXA_CHANNEL_PASSWORD",
+            "ORBINVEXA_KEY",
+        ] {
+            std::env::remove_var(var);
+        }
+    }
+}
+
+fn main() -> ExitCode {
     crypto::harden_process_memory();
 
-    let mut cli = Cli::parse();
+    // Parse CLI (including env-backed secrets) and capture detached boot notification strictly
+    // while single-threaded, then scrub secret env vars BEFORE starting Tokio (Rust 2024 UB fix, ORBX-10).
+    let cli = Cli::parse();
+    let boot_notify = take_boot_notify_env_single_threaded();
+    scrub_secret_env_single_threaded();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error [InternalError]: failed to build async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    runtime.block_on(async_main(cli, boot_notify))
+}
+
+async fn async_main(
+    mut cli: Cli,
+    boot_notify: Option<(SocketAddr, Zeroizing<String>)>,
+) -> ExitCode {
     let json_mode = cli.json;
     let started = Instant::now();
 
@@ -366,6 +412,7 @@ async fn main() -> ExitCode {
         let resolved = load_and_resolve_settings(&cli);
         return match handle_hidden_daemon_serve(
             resolved,
+            boot_notify,
             create_channel,
             no_channel_password,
             session_ttl,
@@ -380,6 +427,8 @@ async fn main() -> ExitCode {
             Err(_) => ExitCode::FAILURE,
         };
     }
+
+    drop(boot_notify);
 
     match run_cli(cli).await {
         Ok(result) => {
@@ -455,12 +504,15 @@ fn load_and_resolve_settings(cli: &Cli) -> Result<ResolvedClientSettings, Client
             strict_blind: cli.strict_blind,
             allow_hub_visible: cli.allow_hub_visible,
             controller_pubkey: None,
+            node_pubkey: cli.node_pubkey.clone(),
             identity_key_path: cli.identity_key.clone(),
             allow_unpinned_controller: false,
             chunk_size: None,
+            max_transfer_bytes: cli.max_transfer_bytes,
             wait_secs: cli.wait_secs,
             node_ttl_secs: None,
             node_idle_timeout_secs: None,
+            node_root_dir: None,
         },
     )
 }
@@ -606,6 +658,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             remote_path,
                             local_path: abs_local,
                             no_compress,
+                            max_transfer_bytes: cli.max_transfer_bytes,
                         },
                         started,
                     )
@@ -632,6 +685,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             remote_path,
                             chunk_size: Some(chunk_size),
                             no_compress,
+                            max_transfer_bytes: cli.max_transfer_bytes,
                         },
                         started,
                     )
@@ -820,6 +874,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                     orbinvexa_client_core::TransferOptions {
                         chunk_size: resolved.chunk_size,
                         allow_compression: !no_compress,
+                        max_transfer_bytes: resolved.max_transfer_bytes,
                     },
                 )
                 .await?;
@@ -856,6 +911,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                     orbinvexa_client_core::TransferOptions {
                         chunk_size,
                         allow_compression: !no_compress,
+                        max_transfer_bytes: resolved.max_transfer_bytes,
                     },
                 )
                 .await?;
@@ -1081,6 +1137,20 @@ mod tests {
                 ..
             }
         ));
+
+        // Phase 13B flags: `--node-pubkey` and `--max-transfer-bytes`
+        let pubkey_hex = "a".repeat(64);
+        let pinned = Cli::try_parse_from([
+            "orbinvexa",
+            "--node-pubkey",
+            &pubkey_hex,
+            "--max-transfer-bytes",
+            "1048576",
+            "status",
+        ])
+        .expect("parse --node-pubkey and --max-transfer-bytes");
+        assert_eq!(pinned.node_pubkey.as_deref(), Some(pubkey_hex.as_str()));
+        assert_eq!(pinned.max_transfer_bytes, Some(1_048_576));
     }
 
     #[tokio::test]

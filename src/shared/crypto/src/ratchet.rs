@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::aead::{decrypt_with_message_key, encrypt_with_message_key};
 use crate::error::CryptoError;
-use crate::kdf::{kdf_chain, kdf_initial, kdf_root};
+use crate::kdf::{kdf_chain, kdf_initial_with_psk, kdf_root};
 use crate::keys::{ChainKey, DhKeyPair, MessageKey, PublicKeyBytes, RootKey, SecretKeyBytes};
 
 /// Fixed wire size of [`RatchetHeader`]: 32-byte X25519 pubkey + 4-byte `prev_chain_len` + 4-byte `msg_num`.
@@ -127,7 +127,16 @@ impl RatchetSession {
         shared_secret: SecretKeyBytes,
         remote_public: PublicKeyBytes,
     ) -> Result<Self, CryptoError> {
-        let (initial_rk, _initial_ck) = kdf_initial(&shared_secret)?;
+        Self::init_initiator_with_psk(shared_secret, remote_public, None)
+    }
+
+    /// Initializes the **Initiator** (Alice) side with an optional domain-separated channel `e2e_psk` (`ORBX-01`).
+    pub fn init_initiator_with_psk(
+        shared_secret: SecretKeyBytes,
+        remote_public: PublicKeyBytes,
+        e2e_psk: Option<&[u8; 32]>,
+    ) -> Result<Self, CryptoError> {
+        let (initial_rk, _initial_ck) = kdf_initial_with_psk(&shared_secret, e2e_psk)?;
         let dh_self = DhKeyPair::generate();
         let dh_out = dh_self.diffie_hellman(&remote_public)?;
         let (root_key, send_chain) = kdf_root(&initial_rk, &dh_out)?;
@@ -152,7 +161,16 @@ impl RatchetSession {
         shared_secret: SecretKeyBytes,
         local_keypair: DhKeyPair,
     ) -> Result<Self, CryptoError> {
-        let (root_key, _initial_ck) = kdf_initial(&shared_secret)?;
+        Self::init_responder_with_psk(shared_secret, local_keypair, None)
+    }
+
+    /// Initializes the **Responder** (Bob) side with an optional domain-separated channel `e2e_psk` (`ORBX-01`).
+    pub fn init_responder_with_psk(
+        shared_secret: SecretKeyBytes,
+        local_keypair: DhKeyPair,
+        e2e_psk: Option<&[u8; 32]>,
+    ) -> Result<Self, CryptoError> {
+        let (root_key, _initial_ck) = kdf_initial_with_psk(&shared_secret, e2e_psk)?;
 
         Ok(Self {
             dh_self: local_keypair,

@@ -1,6 +1,6 @@
 //! Domain types and value objects for `orbinvexa-client-core`.
 
-use crypto::IdentityKeyPair;
+use crypto::{IdentityKeyPair, IdentityPublicKey};
 use proto::{NicknamePolicy, PeerId, PeerRole};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,6 +11,9 @@ use zeroize::Zeroizing;
 
 /// Default E2E file transfer chunk size (256 KiB).
 pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Default maximum single file transfer size (16 GiB, `ORBX-08`).
+pub const DEFAULT_MAX_TRANSFER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Hub capabilities advertised upon initial Control Stream handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,10 @@ pub struct HubEndpointConfig {
     pub nickname: Option<String>,
     /// Optional Controller Ed25519 identity keypair for Zero-Trust `HandshakeInitV2`.
     pub controller_identity: Option<Arc<IdentityKeyPair>>,
+    /// Optional explicit Node Ed25519 public key pin (`--node-pubkey`, `ORBX-01`).
+    pub expected_node_key: Option<IdentityPublicKey>,
+    /// Maximum single file transfer size in bytes (default: 16 GiB, `ORBX-08`).
+    pub max_transfer_bytes: u64,
 }
 
 impl HubEndpointConfig {
@@ -70,6 +77,8 @@ impl HubEndpointConfig {
             strict_blind: true,
             nickname: None,
             controller_identity: None,
+            expected_node_key: None,
+            max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
         }
     }
 
@@ -96,6 +105,18 @@ impl HubEndpointConfig {
         self.controller_identity = Some(identity);
         self
     }
+
+    /// Pins an explicit expected Node Ed25519 public key (`--node-pubkey`, `ORBX-01`).
+    pub fn with_expected_node_key(mut self, node_key: Option<IdentityPublicKey>) -> Self {
+        self.expected_node_key = node_key;
+        self
+    }
+
+    /// Sets the maximum allowed single file transfer size in bytes (`--max-transfer-bytes`, `ORBX-08`).
+    pub fn with_max_transfer_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_transfer_bytes = max_bytes.max(1);
+        self
+    }
 }
 
 impl fmt::Debug for HubEndpointConfig {
@@ -108,6 +129,7 @@ impl fmt::Debug for HubEndpointConfig {
             .field("has_hub_password", &self.hub_password.is_some())
             .field("strict_blind", &self.strict_blind)
             .field("has_nickname", &self.nickname.is_some())
+            .field("has_expected_node_key", &self.expected_node_key.is_some())
             .finish()
     }
 }
@@ -120,7 +142,7 @@ pub struct ChannelHandle {
     pub max_peers: u16,
     pub chunk_size: u32,
     pub known_peers: Vec<(PeerId, PeerRole)>,
-    /// Peer nicknames known either from Hub (`hub_visible`) or decrypted E2E (`blind`).
+    /// Peer nicknames verified over E2E Double Ratchet `PeerProfile`.
     pub peer_nicknames: HashMap<PeerId, String>,
     /// Opaque 32-byte channel `owner_token` issued only to the channel creator (never serialized).
     #[serde(skip)]
@@ -128,6 +150,9 @@ pub struct ChannelHandle {
     /// Effective Hub-enforced channel TTL in seconds (`None` = unlimited or legacy Hub).
     #[serde(default)]
     pub effective_ttl_secs: Option<u64>,
+    /// Domain-separated end-to-end channel PSK derived via HKDF-SHA256 (`ORBX-01`, never sent to Hub).
+    #[serde(skip)]
+    pub e2e_psk: Option<Zeroizing<[u8; 32]>>,
 }
 
 /// Result of a remote E2E command execution (`exec`).

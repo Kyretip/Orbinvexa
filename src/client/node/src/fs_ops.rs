@@ -1,17 +1,34 @@
-//! UTF-8 filesystem operations with Windows file-lock (`ErrorCode::FileLocked`) detection.
+//! UTF-8 filesystem operations with Windows file-lock (`ErrorCode::FileLocked`),
+//! symlink write rejection, and optional `--root-dir` confinement (`ORBX-08`).
 
-use proto::{E2eMsg, FsEntry};
+use orbinvexa_client_core::{map_io_error_code, resolve_confined_path};
+use proto::{E2eMsg, ErrorCode, FsEntry};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use orbinvexa_client_core::map_io_error_code;
 
 /// Maximum read chunk served in a single `FsReadRequest` (4 MiB).
 const MAX_FS_READ_BYTES: u32 = 4 * 1024 * 1024;
 
-/// Lists directory entries using UTF-8 Rust `std::fs`.
+/// Lists directory entries using UTF-8 Rust `std::fs` (unconfined).
 pub fn handle_fs_list(id: u64, path: &str) -> E2eMsg {
-    let dir = match std::fs::read_dir(Path::new(path)) {
+    handle_fs_list_in_root(id, path, None)
+}
+
+/// Lists directory entries enforcing optional `--root-dir` confinement (`ORBX-08`).
+pub fn handle_fs_list_in_root(id: u64, path: &str, root_dir: Option<&Path>) -> E2eMsg {
+    let resolved = match resolve_confined_path(root_dir, path, false) {
+        Ok(p) => p,
+        Err(err) => {
+            return E2eMsg::Error {
+                id: Some(id),
+                code: err.error_code(),
+                msg: err.to_string(),
+            };
+        }
+    };
+
+    let dir = match std::fs::read_dir(&resolved) {
         Ok(d) => d,
         Err(err) => {
             return E2eMsg::Error {
@@ -44,16 +61,37 @@ pub fn handle_fs_list(id: u64, path: &str) -> E2eMsg {
     E2eMsg::FsListResponse { id, entries }
 }
 
-/// Reads a bounded byte range from a UTF-8 file path, returning `ErrorCode::FileLocked`
-/// if locked by another Windows process (e.g. Excel/Word).
+/// Reads a bounded byte range from a UTF-8 file path (unconfined).
 pub fn handle_fs_read(id: u64, path: &str, offset: u64, max_bytes: u32) -> E2eMsg {
+    handle_fs_read_in_root(id, path, offset, max_bytes, None)
+}
+
+/// Reads a bounded byte range from a UTF-8 file path enforcing optional `--root-dir` confinement (`ORBX-08`).
+pub fn handle_fs_read_in_root(
+    id: u64,
+    path: &str,
+    offset: u64,
+    max_bytes: u32,
+    root_dir: Option<&Path>,
+) -> E2eMsg {
+    let resolved = match resolve_confined_path(root_dir, path, false) {
+        Ok(p) => p,
+        Err(err) => {
+            return E2eMsg::Error {
+                id: Some(id),
+                code: err.error_code(),
+                msg: err.to_string(),
+            };
+        }
+    };
+
     let limit = if max_bytes == 0 {
         64 * 1024
     } else {
         max_bytes.min(MAX_FS_READ_BYTES)
     } as usize;
 
-    let mut file = match File::open(Path::new(path)) {
+    let mut file = match File::open(&resolved) {
         Ok(f) => f,
         Err(err) => {
             return E2eMsg::Error {
@@ -88,10 +126,41 @@ pub fn handle_fs_read(id: u64, path: &str, offset: u64, max_bytes: u32) -> E2eMs
     }
 }
 
-/// Writes or appends bytes to a UTF-8 file path, returning `ErrorCode::FileLocked`
-/// if locked exclusively by another Windows application.
+/// Writes or appends bytes to a UTF-8 file path (unconfined).
 pub fn handle_fs_write(id: u64, path: &str, data: &[u8], append: bool) -> E2eMsg {
-    let target = Path::new(path);
+    handle_fs_write_in_root(id, path, data, append, None)
+}
+
+/// Writes or appends bytes to a UTF-8 file path, rejecting symlink destinations and enforcing
+/// optional `--root-dir` confinement (`ORBX-08`).
+pub fn handle_fs_write_in_root(
+    id: u64,
+    path: &str,
+    data: &[u8],
+    append: bool,
+    root_dir: Option<&Path>,
+) -> E2eMsg {
+    let target = match resolve_confined_path(root_dir, path, true) {
+        Ok(p) => p,
+        Err(err) => {
+            return E2eMsg::Error {
+                id: Some(id),
+                code: err.error_code(),
+                msg: err.to_string(),
+            };
+        }
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return E2eMsg::Error {
+            id: Some(id),
+            code: ErrorCode::PolicyViolation,
+            msg: format!("refusing to write through symlink destination: {}", target.display()),
+        };
+    }
+
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
         && let Err(err) = std::fs::create_dir_all(parent)
@@ -110,8 +179,13 @@ pub fn handle_fs_write(id: u64, path: &str, data: &[u8], append: bool) -> E2eMsg
     } else {
         options.truncate(true);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
 
-    let mut file = match options.open(target) {
+    let mut file = match options.open(&target) {
         Ok(f) => f,
         Err(err) => {
             return E2eMsg::Error {

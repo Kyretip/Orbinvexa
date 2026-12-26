@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::domain::{DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode};
+use crate::domain::{
+    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_SIZE, HubEndpointConfig, TlsPinMode,
+};
 use crate::error::ClientError;
 
 /// Default Hub QUIC address when unspecified.
@@ -50,11 +52,14 @@ pub struct ClientFileConfig {
     pub node: Option<String>,
     pub strict_blind: Option<bool>,
     pub controller_pubkey: Option<String>,
+    pub node_pubkey: Option<String>,
     pub identity_key_path: Option<PathBuf>,
     pub chunk_size: Option<usize>,
+    pub max_transfer_bytes: Option<u64>,
     pub wait_secs: Option<u64>,
     pub node_ttl_secs: Option<u64>,
     pub node_idle_timeout_secs: Option<u64>,
+    pub node_root_dir: Option<PathBuf>,
 }
 
 impl Drop for ClientFileConfig {
@@ -170,11 +175,17 @@ impl ClientFileConfig {
         if other.controller_pubkey.is_some() {
             self.controller_pubkey = other.controller_pubkey.take();
         }
+        if other.node_pubkey.is_some() {
+            self.node_pubkey = other.node_pubkey.take();
+        }
         if other.identity_key_path.is_some() {
             self.identity_key_path = other.identity_key_path.take();
         }
         if other.chunk_size.is_some() {
             self.chunk_size = other.chunk_size;
+        }
+        if other.max_transfer_bytes.is_some() {
+            self.max_transfer_bytes = other.max_transfer_bytes;
         }
         if other.wait_secs.is_some() {
             self.wait_secs = other.wait_secs;
@@ -184,6 +195,9 @@ impl ClientFileConfig {
         }
         if other.node_idle_timeout_secs.is_some() {
             self.node_idle_timeout_secs = other.node_idle_timeout_secs;
+        }
+        if other.node_root_dir.is_some() {
+            self.node_root_dir = other.node_root_dir.take();
         }
     }
 }
@@ -208,14 +222,20 @@ pub struct ClientCliOverrides {
     pub allow_hub_visible: bool,
     /// Optional expected Controller Ed25519 public key (hex) for `orbinvexa-node`.
     pub controller_pubkey: Option<String>,
+    /// Optional expected Node Ed25519 public key (hex) for Controller (`--node-pubkey`, `ORBX-01`).
+    pub node_pubkey: Option<String>,
     /// Optional explicit path to `controller_identity.key`.
     pub identity_key_path: Option<PathBuf>,
     /// Explicit opt-in escape hatch allowing `orbinvexa-node` to run without a pinned Controller pubkey.
     pub allow_unpinned_controller: bool,
     pub chunk_size: Option<usize>,
+    /// Optional upper bound on single file transfer size in bytes (`--max-transfer-bytes`, `ORBX-08`).
+    pub max_transfer_bytes: Option<u64>,
     pub wait_secs: Option<u64>,
     pub node_ttl_secs: Option<u64>,
     pub node_idle_timeout_secs: Option<u64>,
+    /// Optional filesystem jail root directory for `orbinvexa-node` (`--root-dir`, `ORBX-08`).
+    pub node_root_dir: Option<PathBuf>,
 }
 
 impl Drop for ClientCliOverrides {
@@ -249,12 +269,15 @@ pub struct ResolvedClientSettings {
     pub target_node: Option<String>,
     pub strict_blind: bool,
     pub controller_public_key: Option<IdentityPublicKey>,
+    pub node_public_key: Option<IdentityPublicKey>,
     pub identity_key_path: Option<PathBuf>,
     pub allow_unpinned_controller: bool,
     pub chunk_size: usize,
+    pub max_transfer_bytes: u64,
     pub wait_secs: u64,
     pub node_ttl_secs: u64,
     pub node_idle_timeout_secs: u64,
+    pub node_root_dir: Option<PathBuf>,
 }
 
 impl ResolvedClientSettings {
@@ -269,6 +292,8 @@ impl ResolvedClientSettings {
         .with_hub_password(self.hub_password.as_ref().map(|p| p.as_str().to_string()))
         .with_strict_blind(self.strict_blind)
         .with_nickname(self.name.clone())
+        .with_expected_node_key(self.node_public_key)
+        .with_max_transfer_bytes(self.max_transfer_bytes)
     }
 }
 
@@ -392,6 +417,15 @@ pub fn resolve_client_settings(
         None
     };
 
+    // Node Ed25519 public key pin (ORBX-01): CLI/Env --node-pubkey > YAML node_pubkey
+    let node_public_key = if let Some(raw_pk) = cli.node_pubkey.take() {
+        Some(IdentityPublicKey::from_hex(&raw_pk)?)
+    } else if let Some(raw_pk) = f.node_pubkey.take() {
+        Some(IdentityPublicKey::from_hex(&raw_pk)?)
+    } else {
+        None
+    };
+
     let identity_key_path = cli
         .identity_key_path
         .take()
@@ -403,6 +437,11 @@ pub fn resolve_client_settings(
         .or(f.chunk_size)
         .unwrap_or(DEFAULT_TRANSFER_CHUNK_SIZE)
         .max(1024);
+    let max_transfer_bytes = cli
+        .max_transfer_bytes
+        .or(f.max_transfer_bytes)
+        .unwrap_or(DEFAULT_MAX_TRANSFER_BYTES)
+        .max(1);
     let wait_secs = cli.wait_secs.or(f.wait_secs).unwrap_or(DEFAULT_WAIT_SECS);
     let node_ttl_secs = cli
         .node_ttl_secs
@@ -412,6 +451,11 @@ pub fn resolve_client_settings(
         .node_idle_timeout_secs
         .or(f.node_idle_timeout_secs)
         .unwrap_or(DEFAULT_NODE_IDLE_TIMEOUT_SECS);
+    let node_root_dir = cli
+        .node_root_dir
+        .take()
+        .or_else(|| f.node_root_dir.take())
+        .filter(|p| !p.as_os_str().is_empty());
 
     Ok(ResolvedClientSettings {
         hub,
@@ -425,11 +469,14 @@ pub fn resolve_client_settings(
         target_node,
         strict_blind,
         controller_public_key,
+        node_public_key,
         identity_key_path,
         allow_unpinned_controller,
         chunk_size,
+        max_transfer_bytes,
         wait_secs,
         node_ttl_secs,
         node_idle_timeout_secs,
+        node_root_dir,
     })
 }
