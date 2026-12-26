@@ -752,6 +752,7 @@ pub fn make_ipc_exec(
     wait_secs: u64,
     shell: ShellType,
     command: String,
+    expected_node_key: Option<[u8; 32]>,
 ) -> IpcCommand {
     IpcCommand::Exec {
         peer,
@@ -759,5 +760,6 @@ pub fn make_ipc_exec(
         wait_secs,
         shell,
         command,
+        expected_node_key,
     }
 }

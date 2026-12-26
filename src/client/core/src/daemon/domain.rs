@@ -195,6 +195,8 @@ pub enum IpcCommand {
         wait_secs: u64,
         shell: ShellType,
         command: String,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// List directory entries on a target Node.
     FsList {
@@ -202,6 +204,8 @@ pub enum IpcCommand {
         node: Option<String>,
         wait_secs: u64,
         path: String,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// Read file slice from a target Node.
     FsRead {
@@ -211,6 +215,8 @@ pub enum IpcCommand {
         path: String,
         offset: u64,
         max_bytes: u32,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// Write file bytes to a target Node.
     FsWrite {
@@ -220,6 +226,8 @@ pub enum IpcCommand {
         path: String,
         data: Vec<u8>,
         append: bool,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// Download file from a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
     Pull {
@@ -232,6 +240,8 @@ pub enum IpcCommand {
         no_compress: bool,
         #[serde(default)]
         max_transfer_bytes: Option<u64>,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// Upload file to a target Node on an isolated `FileTransfer` stream (resumable + BLAKE3).
     Push {
@@ -245,6 +255,8 @@ pub enum IpcCommand {
         no_compress: bool,
         #[serde(default)]
         max_transfer_bytes: Option<u64>,
+        #[serde(default)]
+        expected_node_key: Option<[u8; 32]>,
     },
     /// Stop the local daemon and remove `daemon.json` WITHOUT closing the channel on the Hub (`orbinvexa down --leave`).
     ShutdownLeave,

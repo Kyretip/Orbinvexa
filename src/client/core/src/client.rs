@@ -28,6 +28,34 @@ use crate::transfer::{
 pub const HUB_VISIBLE_SECURITY_NOTICE: &str =
     "[SECURITY NOTICE] Connected Hub can observe node nicknames (policy=hub_visible)";
 
+/// Hard upper bound on E2E `PeerProfile.nickname` length in UTF-8 bytes and characters (`ORBX-13`).
+pub const MAX_PEER_NICKNAME_LEN: usize = 64;
+
+/// Hard upper bound on `verified_nicknames` / `shadowing_violations` table entries (`ORBX-13`).
+pub const MAX_VERIFIED_NICKNAMES: usize = 4096;
+
+/// Validates an E2E `PeerProfile.nickname` against length (`<= 64` UTF-8 bytes/chars) and control-char rules (`ORBX-13`).
+///
+/// Returns `Ok(None)` when empty/whitespace-only, `Ok(Some(trimmed))` when valid, or
+/// `Err(ClientError::PolicyViolation(_))` when oversized or containing forbidden control characters.
+pub fn validate_peer_nickname(raw: &str) -> Result<Option<String>, ClientError> {
+    if raw.len() > MAX_PEER_NICKNAME_LEN || raw.chars().count() > MAX_PEER_NICKNAME_LEN {
+        return Err(ClientError::PolicyViolation(format!(
+            "peer nickname exceeds maximum allowed length of {MAX_PEER_NICKNAME_LEN} bytes"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ClientError::PolicyViolation(
+            "peer nickname contains forbidden control characters".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Reusable ORBINVEXA Host/Node client orchestrating Hub capabilities negotiation,
 /// control-plane auth/channels, mutually authenticated Ed25519 + Double Ratchet sessions,
 /// and isolated file transfers.
@@ -638,25 +666,30 @@ impl OrbinvexaClient {
 
         match reply {
             Some(E2eMsg::PeerProfile { nickname }) => {
-                let cleaned = nickname.trim().to_string();
-                if cleaned.is_empty() {
-                    Ok(None)
-                } else {
-                    if let Some(node_pk) = remote_identity {
-                        if let Some(existing_pk) = self.verified_nicknames.get(&cleaned)
-                            && !existing_pk.ct_eq(&node_pk)
-                        {
-                            return Err(ClientError::PolicyViolation(format!(
-                                "nickname shadowing detected: peer {target} claimed verified nickname '{cleaned}' with a different Node Ed25519 identity key"
-                            )));
-                        }
-                        self.verified_nicknames.entry(cleaned.clone()).or_insert(node_pk);
+                let Some(cleaned) = validate_peer_nickname(&nickname)? else {
+                    return Ok(None);
+                };
+                if let Some(node_pk) = remote_identity {
+                    if let Some(existing_pk) = self.verified_nicknames.get(&cleaned)
+                        && !existing_pk.ct_eq(&node_pk)
+                    {
+                        return Err(ClientError::PolicyViolation(format!(
+                            "nickname shadowing detected: peer {target} claimed verified nickname '{cleaned}' with a different Node Ed25519 identity key"
+                        )));
                     }
-                    if let Some(ch) = &mut self.channel {
-                        ch.peer_nicknames.insert(target, cleaned.clone());
+                    if !self.verified_nicknames.contains_key(&cleaned)
+                        && self.verified_nicknames.len() >= MAX_VERIFIED_NICKNAMES
+                    {
+                        return Err(ClientError::PolicyViolation(format!(
+                            "verified_nicknames table capacity ({MAX_VERIFIED_NICKNAMES}) reached"
+                        )));
                     }
-                    Ok(Some(cleaned))
+                    self.verified_nicknames.entry(cleaned.clone()).or_insert(node_pk);
                 }
+                if let Some(ch) = &mut self.channel {
+                    ch.peer_nicknames.insert(target, cleaned.clone());
+                }
+                Ok(Some(cleaned))
             }
             Some(E2eMsg::Error { code, msg, .. }) => Err(ClientError::Remote { code, msg }),
             None => Err(ClientError::PeerDisconnected(format!(

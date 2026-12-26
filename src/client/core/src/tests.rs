@@ -1062,6 +1062,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             wait_secs: 5,
             shell: ShellType::PowerShell,
             command: "whoami".to_string(),
+            expected_node_key: None,
         },
     )
     .await
@@ -1110,6 +1111,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             path: remote_txt.to_string_lossy().into_owned(),
             data: "ğüşıöçĞÜŞİÖÇ".as_bytes().to_vec(),
             append: false,
+            expected_node_key: None,
         },
     )
     .await
@@ -1129,6 +1131,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             path: remote_txt.to_string_lossy().into_owned(),
             offset: 0,
             max_bytes: 4096,
+            expected_node_key: None,
         },
     )
     .await
@@ -1149,6 +1152,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             node: None,
             wait_secs: 5,
             path: dir.to_string_lossy().into_owned(),
+            expected_node_key: None,
         },
     )
     .await
@@ -1178,6 +1182,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             chunk_size: Some(65_536),
             no_compress: false,
             max_transfer_bytes: None,
+            expected_node_key: None,
         },
     )
     .await
@@ -1201,6 +1206,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             local_path: pull_dst.clone(),
             no_compress: false,
             max_transfer_bytes: None,
+            expected_node_key: None,
         },
     )
     .await
@@ -1308,6 +1314,7 @@ async fn daemon_parallel_15x_agent_burst_and_ipc_token_security() {
                     wait_secs: 5,
                     shell: ShellType::Bash,
                     command: cmd_text.clone(),
+                    expected_node_key: None,
                 },
             )
             .await
@@ -2699,6 +2706,7 @@ async fn orbx01_hkdf_e2e_psk_rejects_rogue_node_and_blocks_daemon_nickname_shado
             wait_secs: 5,
             shell: ShellType::Bash,
             command: "whoami".to_string(),
+            expected_node_key: None,
         },
     )
     .await
@@ -2727,6 +2735,7 @@ async fn orbx01_hkdf_e2e_psk_rejects_rogue_node_and_blocks_daemon_nickname_shado
             wait_secs: 2,
             shell: ShellType::Bash,
             command: "whoami".to_string(),
+            expected_node_key: None,
         },
     )
     .await
@@ -2949,6 +2958,7 @@ async fn orbx02_stream_misrouting_rejected_and_hub_visible_enforces_e2e_profile(
             wait_secs: 3,
             shell: ShellType::Bash,
             command: "id".to_string(),
+            expected_node_key: None,
         },
     )
     .await
@@ -2967,6 +2977,7 @@ async fn orbx02_stream_misrouting_rejected_and_hub_visible_enforces_e2e_profile(
             wait_secs: 1,
             shell: ShellType::Bash,
             command: "id".to_string(),
+            expected_node_key: None,
         },
     )
     .await
@@ -3322,4 +3333,300 @@ async fn orbx09_ipc_preauth_rejects_oversized_frame_without_large_allocation() {
     let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
     daemon_task.await.expect("daemon done");
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Faz 13C Security Hardening Tests (ORBX-12 & ORBX-13)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn orbx12_daemon_ipc_expected_node_key_accepts_match_and_rejects_mismatch() {
+    use crate::identity_store::resolve_hub_pin_bytes;
+    use crate::session::HandshakeContext;
+    use crypto::{IdentityKeyPair, IdentityPublicKey};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = temp_test_dir("orbx12_ipc_node_pin");
+    let state_path = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    let ctrl_id = Arc::new(IdentityKeyPair::generate());
+    let honest_node_id = Arc::new(IdentityKeyPair::generate());
+    let wrong_node_id = IdentityKeyPair::generate();
+    let hub_pin = resolve_hub_pin_bytes(
+        &TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        Some(TEST_HUB_CERT_SHA256),
+    );
+
+    let daemon = start_daemon_with_transport(
+        hub.connect_peer(true),
+        DaemonStartConfig {
+            endpoint: HubEndpointConfig::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+                "localhost",
+                TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+                None,
+            )
+            .with_controller_identity(Arc::clone(&ctrl_id)),
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_path.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let invite_raw = daemon.status_report().await.invite_key.clone().expect("invite");
+    let daemon_task = tokio::spawn(async move { daemon.serve().await.expect("serve") });
+    let state = read_state_file(&state_path).expect("read state");
+
+    let exec_received = Arc::new(AtomicUsize::new(0));
+    let exec_received_node = Arc::clone(&exec_received);
+    let honest_node_pk = honest_node_id.public_key();
+    let wrong_node_pk = wrong_node_id.public_key();
+
+    let node_transport = hub.connect_peer(false);
+    let node_id_clone = Arc::clone(&honest_node_id);
+    let node_task = tokio::spawn(async move {
+        let decoded = InviteKey::decode(&invite_raw).expect("decode invite");
+        let expected_ctrl = IdentityPublicKey::new(decoded.controller_public_key.expect("ctrl pk"));
+        let mut c = OrbinvexaClient::with_transport(Arc::clone(&node_transport) as _);
+        c.negotiate_capabilities(true).await.expect("caps");
+        let h = c
+            .join_channel(decoded.channel_id.clone(), None, PeerRole::Node)
+            .await
+            .expect("node join");
+        let ctx = Arc::new(HandshakeContext {
+            channel_id: h.channel_id,
+            hub_pin_bytes: hub_pin,
+            self_peer_id: h.self_peer_id,
+            e2e_psk: None,
+        });
+        while let Ok(Some(inc)) = node_transport.accept_relay_stream().await {
+            let ctx_r = Arc::clone(&ctx);
+            let id_r = Arc::clone(&node_id_clone);
+            let exec_ctr = Arc::clone(&exec_received_node);
+            tokio::spawn(async move {
+                if let Ok(mut s) = E2eStreamSession::accept_responder_authenticated(
+                    inc.source_peer_id,
+                    inc.stream_type,
+                    inc.stream,
+                    &ctx_r,
+                    &id_r,
+                    expected_ctrl,
+                )
+                .await
+                {
+                    while let Ok(Some(msg)) = s.recv_msg().await {
+                        let rep = match msg {
+                            E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
+                                nickname: "pinned-node".to_string(),
+                            },
+                            E2eMsg::ExecRequest { id, .. } => {
+                                exec_ctr.fetch_add(1, Ordering::SeqCst);
+                                E2eMsg::ExecResponse {
+                                    id,
+                                    stdout: "pinned-node-ok".to_string(),
+                                    stderr: String::new(),
+                                    exit_code: 0,
+                                    duration_ms: 1,
+                                }
+                            }
+                            _ => break,
+                        };
+                        if s.send_msg(&rep).await.is_err() {
+                            break;
+                        }
+                    }
+                    s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Wait briefly so the Node joins the channel.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Mismatched `expected_node_key` MUST be rejected with PolicyViolation BEFORE sending any ExecRequest!
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: None,
+            wait_secs: 3,
+            shell: ShellType::Bash,
+            command: "echo should-not-run".to_string(),
+            expected_node_key: Some(*wrong_node_pk.as_bytes()),
+        },
+    )
+    .await
+    .expect("ipc mismatch")
+    {
+        IpcResponse::Error { code, .. } => assert_eq!(
+            code,
+            ErrorCode::PolicyViolation,
+            "mismatched --node-pubkey over daemon IPC must fail with PolicyViolation"
+        ),
+        other => panic!("expected PolicyViolation on mismatched node_pubkey, got {other:?}"),
+    }
+    assert_eq!(
+        exec_received.load(Ordering::SeqCst),
+        0,
+        "plaintext ExecRequest MUST NOT be sent when --node-pubkey mismatches"
+    );
+
+    // 2. Matching `expected_node_key` MUST be accepted cleanly.
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: None,
+            wait_secs: 3,
+            shell: ShellType::Bash,
+            command: "echo allowed".to_string(),
+            expected_node_key: Some(*honest_node_pk.as_bytes()),
+        },
+    )
+    .await
+    .expect("ipc match")
+    {
+        IpcResponse::Exec(res) => {
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "pinned-node-ok");
+        }
+        other => panic!("expected Exec success on matching node_pubkey, got {other:?}"),
+    }
+    assert_eq!(exec_received.load(Ordering::SeqCst), 1);
+
+    // 3. Subsequent mismatched `expected_node_key` (even with cached registry key) MUST still reject with PolicyViolation!
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: None,
+            wait_secs: 3,
+            shell: ShellType::Bash,
+            command: "echo blocked-again".to_string(),
+            expected_node_key: Some(*wrong_node_pk.as_bytes()),
+        },
+    )
+    .await
+    .expect("ipc mismatch cached")
+    {
+        IpcResponse::Error { code, .. } => assert_eq!(code, ErrorCode::PolicyViolation),
+        other => panic!("expected PolicyViolation on cached mismatch, got {other:?}"),
+    }
+    assert_eq!(exec_received.load(Ordering::SeqCst), 1);
+
+    node_task.abort();
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    daemon_task.await.expect("daemon done");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orbx13_peer_nickname_length_control_and_verified_table_cap_enforced() {
+    use crate::client::{MAX_PEER_NICKNAME_LEN, MAX_VERIFIED_NICKNAMES, validate_peer_nickname};
+    use crate::daemon::engine::PeerRegistryState;
+    use crypto::IdentityPublicKey;
+
+    // 1. Nickname length boundary (<= 64 accepted, > 64 rejected) and control character rejection.
+    let exact_64 = "a".repeat(MAX_PEER_NICKNAME_LEN);
+    assert_eq!(
+        validate_peer_nickname(&exact_64).expect("64-byte nickname allowed"),
+        Some(exact_64)
+    );
+    let over_64 = "a".repeat(MAX_PEER_NICKNAME_LEN + 1);
+    assert!(matches!(
+        validate_peer_nickname(&over_64),
+        Err(ClientError::PolicyViolation(_))
+    ));
+    assert!(matches!(
+        validate_peer_nickname("bad\nnewline"),
+        Err(ClientError::PolicyViolation(_))
+    ));
+    assert!(matches!(
+        validate_peer_nickname("bad\0nul"),
+        Err(ClientError::PolicyViolation(_))
+    ));
+    assert_eq!(validate_peer_nickname("   ").expect("whitespace -> None"), None);
+
+    // 2. End-to-end `OrbinvexaClient::query_peer_profile` rejects > 64 char PeerProfile.nickname with PolicyViolation.
+    let (client_stream, node_stream) = duplex_pair();
+    let hub_mock = MockTransport::new(vec![]);
+    hub_mock.push_relay_stream(client_stream).await;
+    let mut client = OrbinvexaClient::with_transport(hub_mock);
+    client.set_legacy_unpinned_handshake(true);
+
+    let fake_node = tokio::spawn(async move {
+        let mut s = E2eStreamSession::accept_responder(PeerId::new(1), StreamType::Command, node_stream)
+            .await
+            .expect("accept");
+        let _req = s.recv_msg().await.expect("recv profile");
+        s.send_msg(&E2eMsg::PeerProfile {
+            nickname: "z".repeat(MAX_PEER_NICKNAME_LEN + 1),
+        })
+        .await
+        .expect("send oversized profile");
+        s.shutdown().await;
+    });
+
+    let prof_err = client
+        .query_peer_profile(PeerId::new(2))
+        .await
+        .err()
+        .expect("oversized E2E PeerProfile.nickname MUST be rejected");
+    assert_eq!(prof_err.error_code(), ErrorCode::PolicyViolation);
+    fake_node.await.expect("fake node");
+
+    // 3. Daemon `PeerRegistryState` enforces hard `MAX_VERIFIED_NICKNAMES` (4096) cap on both maps.
+    let mut reg = PeerRegistryState::default();
+    let pk_a = IdentityPublicKey::new([0x11u8; 32]);
+    let pk_b = IdentityPublicKey::new([0x22u8; 32]);
+
+    for i in 0..MAX_VERIFIED_NICKNAMES {
+        let nick = format!("node-{i}");
+        let res = reg.record_verified_nickname(PeerId::new((i + 1) as u32), &nick, pk_a);
+        assert!(res.is_ok(), "entry {i} within cap must succeed");
+    }
+    assert_eq!(reg.verified_nicknames_len(), MAX_VERIFIED_NICKNAMES);
+
+    // 4097th unique nickname MUST be rejected with PolicyViolation without growing the map!
+    let cap_err = reg
+        .record_verified_nickname(
+            PeerId::new((MAX_VERIFIED_NICKNAMES + 1) as u32),
+            "node-overflow",
+            pk_a,
+        )
+        .err()
+        .expect("exceeding MAX_VERIFIED_NICKNAMES must fail");
+    assert_eq!(cap_err.error_code(), ErrorCode::PolicyViolation);
+    assert_eq!(reg.verified_nicknames_len(), MAX_VERIFIED_NICKNAMES);
+
+    // Oversized nickname directly into PeerRegistryState is also rejected with PolicyViolation.
+    let len_err = reg
+        .record_verified_nickname(PeerId::new(9999), &"x".repeat(MAX_PEER_NICKNAME_LEN + 1), pk_a)
+        .err()
+        .expect("oversized nickname in registry must fail");
+    assert_eq!(len_err.error_code(), ErrorCode::PolicyViolation);
+
+    // Shadowing violations map is also strictly capped at MAX_VERIFIED_NICKNAMES (4096).
+    for i in 0..MAX_VERIFIED_NICKNAMES {
+        let nick = format!("node-{i}");
+        let err = reg
+            .record_verified_nickname(PeerId::new(100_000 + i as u32), &nick, pk_b)
+            .err()
+            .expect("shadowing must fail");
+        assert_eq!(err.error_code(), ErrorCode::PolicyViolation);
+    }
+    assert_eq!(reg.shadowing_violations_len(), MAX_VERIFIED_NICKNAMES);
 }
