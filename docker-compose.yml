@@ -2,7 +2,7 @@ services:
   orbinvexa-hub:
     build: .
     # To pull a prebuilt release image instead of building locally, uncomment:
-    # image: ghcr.io/<owner>/orbinvexa-hub:v0.2
+    # image: ghcr.io/kyretip/orbinvexa-hub:v0.2
     container_name: orbinvexa-hub
     ports:
       - "${ORBINVEXA_BIND_PORT:-4433}:4433/udp"

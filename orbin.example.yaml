@@ -1,7 +1,7 @@
 # ==============================================================================
 # Orbinvexa v0.2 Unified Configuration Template (`orbin.example.yaml`)
 # ==============================================================================
-# Copy to `orbin.yaml` (ignored by Docker and never commit secrets to git):
+# Copy to `orbin.yaml` (excluded from Docker build context and gitignored):
 #   cp orbin.example.yaml orbin.yaml
 #
 # Strict precedence order:
@@ -17,7 +17,7 @@ hub:
   bind_ip: "0.0.0.0"
   bind_port: 4433
 
-  # Global connection, channel, and pre-auth slot limits (Faz 13A)
+  # Global connection, channel, and pre-auth slot limits
   max_total_connections: 1024
   max_peers_per_channel: 16
   max_channels: 1024
@@ -52,7 +52,7 @@ hub:
   rate_limit_max_auth_strikes: 5
   rate_limit_ban_secs: 30
 
-  # Hub Armor & QoS (Faz 10A)
+  # Hub Armor & QoS
   # Argon2id KDF concurrency semaphore (default: available_parallelism.clamp(1, 4).min(2))
   max_concurrent_kdf: 2
   # Optional aggregate Bulk stream cap in Mbps (omit for unlimited when Green)
@@ -61,7 +61,7 @@ hub:
   # idle_session_timeout_secs: 1800
   evict_idle_under_pressure: true
 
-  # Channel lifecycle & Master grace policy (Faz 12)
+  # Channel lifecycle & Master grace policy
   default_channel_ttl_secs: 3600       # 1 hour default when creator omits --session-ttl
   max_channel_ttl_secs: 86400          # 24 hour upper bound (0 = allow unlimited opt-in)
   master_grace_timeout_secs: 180       # 3 minute grace on unexpected Master drop (0 = instant close)
@@ -90,7 +90,7 @@ client:
   # Zero-Trust policy: fail closed if Hub announces `hub_visible` (default: true)
   strict_blind: true
 
-  # Optional default target Node nickname and pinned Node Ed25519 public key (64 hex chars, Faz 13B/13C)
+  # Optional default target Node nickname and pinned Node Ed25519 public key (64 hex chars)
   # node: "worker-01"
   # node_pubkey: "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -99,7 +99,7 @@ client:
 
   # Transfer & discovery tuning
   chunk_size: 262144                   # 256 KiB per E2E transfer chunk
-  max_transfer_bytes: 17179869184      # 16 GiB hard single-file transfer cap (ORBX-08)
+  max_transfer_bytes: 17179869184      # 16 GiB hard single-file transfer cap
   wait_secs: 10                        # Seconds to wait for Node discovery
 
 # ------------------------------------------------------------------------------
@@ -112,11 +112,11 @@ node:
   # Pinned Controller Ed25519 public key (64 hex chars; auto-populated from v2 `orbx_` key)
   # controller_pubkey: "0000000000000000000000000000000000000000000000000000000000000000"
 
-  # Local self-protection timers (Faz 12)
+  # Local self-protection timers
   node_ttl_secs: 3600                  # 1 hour max session lifetime (CLI: --ttl, env: ORBINVEXA_NODE_TTL_SECS)
   node_idle_timeout_secs: 900          # 15 min idle timeout with 0 streams (CLI: --idle-timeout, env: ORBINVEXA_NODE_IDLE_TIMEOUT_SECS)
 
-  # Optional filesystem jail root directory for ls/read/write/push/pull (Faz 13B, ORBX-08)
+  # Optional filesystem jail root directory for ls/read/write/push/pull
   # CLI: --root-dir, env: ORBINVEXA_NODE_ROOT_DIR
   # node_root_dir: "/srv/orbinvexa-sandbox"
 
