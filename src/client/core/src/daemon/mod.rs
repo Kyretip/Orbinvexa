@@ -10,8 +10,8 @@ pub use domain::{
     DaemonStatusReport, IpcAuthToken, IpcCommand, IpcPreAuth, IpcResponse,
 };
 pub use engine::{
-    DaemonChannelMode, DaemonStartConfig, MAX_CONCURRENT_IPC_CONNS, RunningDaemon, start_daemon,
-    start_daemon_with_transport,
+    DaemonChannelMode, DaemonStartConfig, MAX_CONCURRENT_IPC_CONNS, MAX_VERIFIED_NICKNAMES,
+    RunningDaemon, start_daemon, start_daemon_with_transport,
 };
 pub use ipc::{
     IPC_PREAUTH_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_IPC_PREAUTH_FRAME_BYTES, bind_loopback_listener,

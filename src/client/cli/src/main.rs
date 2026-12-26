@@ -586,12 +586,28 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                 .wait_secs
                 .or_else(|| file_cfg.as_ref().and_then(|f| f.wait_secs))
                 .unwrap_or(10);
+            // ORBX-12: Propagate `--node-pubkey` (CLI/env/config) into transparent daemon IPC commands,
+            // failing closed on invalid hex before sending any IPC request.
+            let raw_node_pubkey = cli
+                .node_pubkey
+                .clone()
+                .or_else(|| file_cfg.as_ref().and_then(|f| f.node_pubkey.clone()));
+            let expected_node_key = match raw_node_pubkey {
+                Some(raw_pk) => Some(*crypto::IdentityPublicKey::from_hex(&raw_pk)?.as_bytes()),
+                None => None,
+            };
 
             let daemon_cmd = std::mem::replace(&mut cli.command, Commands::Status);
             return match daemon_cmd {
                 Commands::Exec { shell, command } => {
-                    let ipc_cmd =
-                        make_ipc_exec(cli.peer, target_node, wait_secs, shell.into(), command);
+                    let ipc_cmd = make_ipc_exec(
+                        cli.peer,
+                        target_node,
+                        wait_secs,
+                        shell.into(),
+                        command,
+                        expected_node_key,
+                    );
                     execute_via_daemon(&active_state, ipc_cmd, started).await
                 }
                 Commands::Ls { path } => {
@@ -600,6 +616,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                         node: target_node,
                         wait_secs,
                         path,
+                        expected_node_key,
                     };
                     execute_via_daemon(&active_state, ipc_cmd, started).await
                 }
@@ -615,6 +632,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                         path,
                         offset,
                         max_bytes,
+                        expected_node_key,
                     };
                     execute_via_daemon(&active_state, ipc_cmd, started).await
                 }
@@ -640,6 +658,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                         path,
                         data,
                         append,
+                        expected_node_key,
                     };
                     execute_via_daemon(&active_state, ipc_cmd, started).await
                 }
@@ -659,6 +678,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             local_path: abs_local,
                             no_compress,
                             max_transfer_bytes: cli.max_transfer_bytes,
+                            expected_node_key,
                         },
                         started,
                     )
@@ -686,6 +706,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                             chunk_size: Some(chunk_size),
                             no_compress,
                             max_transfer_bytes: cli.max_transfer_bytes,
+                            expected_node_key,
                         },
                         started,
                     )

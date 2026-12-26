@@ -15,13 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::client::OrbinvexaClient;
+pub use crate::client::MAX_VERIFIED_NICKNAMES;
+use crate::client::{OrbinvexaClient, validate_peer_nickname};
 use crate::daemon::domain::{
     ConnectedNodeInfo, DaemonStateFile, DaemonStatusReport, IpcAuthToken, IpcCommand, IpcPreAuth,
     IpcResponse,
@@ -86,15 +88,76 @@ struct TrackedNode {
 }
 
 #[derive(Default)]
-struct PeerRegistryState {
+pub(crate) struct PeerRegistryState {
     nodes: HashMap<PeerId, TrackedNode>,
     probing: HashSet<PeerId>,
-    /// Session-lifetime verified `nickname -> IdentityPublicKey` lock (`ORBX-01`).
+    /// Session-lifetime verified `nickname -> IdentityPublicKey` lock (`ORBX-01`, capped at `MAX_VERIFIED_NICKNAMES` — `ORBX-13`).
     /// Never cleared on `PeerDisconnected` so a rogue peer cannot shadow a verified nickname.
     verified_nicknames: HashMap<String, IdentityPublicKey>,
-    /// Recorded nickname shadowing violations rejected during E2E `PeerProfile` verification.
+    /// Recorded nickname shadowing violations rejected during E2E `PeerProfile` verification (capped at `MAX_VERIFIED_NICKNAMES` — `ORBX-13`).
     shadowing_violations: HashMap<String, String>,
     next_join_order: u64,
+}
+
+impl PeerRegistryState {
+    /// Validates and records a verified E2E `PeerProfile.nickname -> IdentityPublicKey` mapping,
+    /// enforcing `MAX_PEER_NICKNAME_LEN` (`64`), control-char rules, anti-shadowing (`ORBX-01`),
+    /// and the hard `MAX_VERIFIED_NICKNAMES` (`4096`) table cap on both maps (`ORBX-13`).
+    pub(crate) fn record_verified_nickname(
+        &mut self,
+        peer_id: PeerId,
+        raw_nick: &str,
+        node_pk: IdentityPublicKey,
+    ) -> Result<Option<String>, ClientError> {
+        let Some(nick) = validate_peer_nickname(raw_nick)? else {
+            return Ok(None);
+        };
+
+        if let Some(pinned_pk) = self.verified_nicknames.get(&nick)
+            && !bool::from(pinned_pk.as_bytes().ct_eq(node_pk.as_bytes()))
+        {
+            let violation = format!(
+                "nickname shadowing detected: peer {peer_id} claimed verified nickname '{nick}' with a different Node Ed25519 identity key"
+            );
+            self.nodes.remove(&peer_id);
+            if !self.shadowing_violations.contains_key(&nick)
+                && self.shadowing_violations.len() >= MAX_VERIFIED_NICKNAMES
+            {
+                return Err(ClientError::PolicyViolation(format!(
+                    "daemon shadowing_violations table capacity ({MAX_VERIFIED_NICKNAMES}) reached"
+                )));
+            }
+            self.shadowing_violations.insert(nick, violation.clone());
+            return Err(ClientError::PolicyViolation(violation));
+        }
+
+        if !self.verified_nicknames.contains_key(&nick)
+            && self.verified_nicknames.len() >= MAX_VERIFIED_NICKNAMES
+        {
+            return Err(ClientError::PolicyViolation(format!(
+                "daemon verified_nicknames table capacity ({MAX_VERIFIED_NICKNAMES}) reached"
+            )));
+        }
+
+        self.verified_nicknames
+            .entry(nick.clone())
+            .or_insert(node_pk);
+        self.shadowing_violations.remove(&nick);
+        if let Some(node) = self.nodes.get_mut(&peer_id) {
+            node.nickname = Some(nick.clone());
+        }
+        Ok(Some(nick))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_nicknames_len(&self) -> usize {
+        self.verified_nicknames.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadowing_violations_len(&self) -> usize {
+        self.shadowing_violations.len()
+    }
 }
 
 /// Shared state across concurrent IPC request handlers and the Stream 0 control listener.
@@ -593,22 +656,15 @@ fn spawn_e2e_profile_probe(shared: Arc<DaemonShared>, peer_id: PeerId) {
         {
             let mut reg = shared.registry.write().await;
             reg.probing.remove(&peer_id);
-            if let Ok(Some((nick, node_pk))) = probe_res {
-                if let Some(pinned_pk) = reg.verified_nicknames.get(&nick)
-                    && !pinned_pk.ct_eq(&node_pk)
-                {
-                    let violation = format!(
-                        "nickname shadowing detected: peer {peer_id} claimed verified nickname '{nick}' with a different Node Ed25519 identity key"
-                    );
-                    warn!("{violation}");
-                    reg.nodes.remove(&peer_id);
-                    reg.shadowing_violations.insert(nick, violation);
-                } else {
-                    reg.verified_nicknames.entry(nick.clone()).or_insert(node_pk);
-                    reg.shadowing_violations.remove(&nick);
-                    if let Some(node) = reg.nodes.get_mut(&peer_id) {
-                        node.nickname = Some(nick);
+            match probe_res {
+                Ok(Some((nick, node_pk))) => {
+                    if let Err(err) = reg.record_verified_nickname(peer_id, &nick, node_pk) {
+                        warn!("{err}");
                     }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("E2E PeerProfile probe rejected for peer {peer_id}: {err}");
                 }
             }
         }
@@ -620,7 +676,8 @@ async fn query_e2e_peer_profile(
     shared: &DaemonShared,
     target: PeerId,
 ) -> Result<Option<(String, IdentityPublicKey)>, ClientError> {
-    let mut session = open_authenticated_stream_session(shared, target, StreamType::Command).await?;
+    let mut session =
+        open_authenticated_stream_session(shared, target, StreamType::Command, None).await?;
     let node_pk = session.remote_identity();
     let local = shared.local_nickname.clone().unwrap_or_default();
     session
@@ -631,11 +688,9 @@ async fn query_e2e_peer_profile(
 
     match (reply, node_pk) {
         (Some(E2eMsg::PeerProfile { nickname }), Some(pk)) => {
-            let trimmed = nickname.trim().to_string();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some((trimmed, pk)))
+            match validate_peer_nickname(&nickname)? {
+                Some(clean) => Ok(Some((clean, pk))),
+                None => Ok(None),
             }
         }
         _ => Ok(None),
@@ -737,7 +792,18 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             wait_secs,
             shell,
             command,
-        } => match execute_mux_exec(shared, peer, node, wait_secs, shell, command).await {
+            expected_node_key,
+        } => match execute_mux_exec(
+            shared,
+            peer,
+            node,
+            wait_secs,
+            shell,
+            command,
+            expected_node_key.map(IdentityPublicKey::new),
+        )
+        .await
+        {
             Ok(res) => IpcResponse::Exec(res),
             Err(err) => ipc_err(err),
         },
@@ -746,7 +812,17 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             node,
             wait_secs,
             path,
-        } => match execute_mux_fs_ls(shared, peer, node, wait_secs, path).await {
+            expected_node_key,
+        } => match execute_mux_fs_ls(
+            shared,
+            peer,
+            node,
+            wait_secs,
+            path,
+            expected_node_key.map(IdentityPublicKey::new),
+        )
+        .await
+        {
             Ok(entries) => IpcResponse::FsList(entries),
             Err(err) => ipc_err(err),
         },
@@ -757,7 +833,18 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             path,
             offset,
             max_bytes,
-        } => match execute_mux_fs_read(shared, peer, node, wait_secs, path, offset, max_bytes).await
+            expected_node_key,
+        } => match execute_mux_fs_read(
+            shared,
+            peer,
+            node,
+            wait_secs,
+            path,
+            offset,
+            max_bytes,
+            expected_node_key.map(IdentityPublicKey::new),
+        )
+        .await
         {
             Ok((data, eof)) => IpcResponse::FsRead { data, eof },
             Err(err) => ipc_err(err),
@@ -769,7 +856,19 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             path,
             data,
             append,
-        } => match execute_mux_fs_write(shared, peer, node, wait_secs, path, data, append).await {
+            expected_node_key,
+        } => match execute_mux_fs_write(
+            shared,
+            peer,
+            node,
+            wait_secs,
+            path,
+            data,
+            append,
+            expected_node_key.map(IdentityPublicKey::new),
+        )
+        .await
+        {
             Ok(bytes_written) => IpcResponse::FsWrite { bytes_written },
             Err(err) => ipc_err(err),
         },
@@ -781,6 +880,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             local_path,
             no_compress,
             max_transfer_bytes,
+            expected_node_key,
         } => match execute_mux_pull(
             shared,
             peer,
@@ -790,6 +890,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             &local_path,
             no_compress,
             max_transfer_bytes,
+            expected_node_key.map(IdentityPublicKey::new),
         )
         .await
         {
@@ -805,6 +906,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             chunk_size,
             no_compress,
             max_transfer_bytes,
+            expected_node_key,
         } => {
             match execute_mux_push(
                 shared,
@@ -816,6 +918,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
                 chunk_size,
                 no_compress,
                 max_transfer_bytes,
+                expected_node_key.map(IdentityPublicKey::new),
             )
             .await
             {
@@ -966,19 +1069,45 @@ async fn resolve_target_peer(
 }
 
 /// Opens a fresh isolated QUIC stream with mutually authenticated Ed25519 `HandshakeInitV2`/`AckV2`,
-/// enforcing `--node-pubkey` / first-seen Node identity pinning, channel `e2e_psk` binding (`ORBX-01`),
-/// stream routing binding (`ORBX-02`), and 64-bit Connection SAS (`ORBX-07`).
+/// enforcing per-command (`ORBX-12`) and daemon-wide `--node-pubkey` / first-seen Node identity pinning,
+/// channel `e2e_psk` binding (`ORBX-01`), stream routing binding (`ORBX-02`), and 64-bit Connection SAS (`ORBX-07`).
 async fn open_authenticated_stream_session(
     shared: &DaemonShared,
     target: PeerId,
     stream_type: StreamType,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<E2eStreamSession, ClientError> {
-    let pinned_node_key = if let Some(explicit_pk) = shared.expected_node_key {
-        Some(explicit_pk)
-    } else {
+    // ORBX-12: If both daemon-wide and per-command `--node-pubkey` pins are present, they MUST match.
+    let explicit_expected_key = match (shared.expected_node_key, expected_node_key) {
+        (Some(daemon_pk), Some(req_pk)) => {
+            if !bool::from(daemon_pk.as_bytes().ct_eq(req_pk.as_bytes())) {
+                return Err(ClientError::PolicyViolation(
+                    "per-command --node-pubkey conflicts with daemon-wide pinned Node Ed25519 identity key"
+                        .to_string(),
+                ));
+            }
+            Some(req_pk)
+        }
+        (Some(daemon_pk), None) => Some(daemon_pk),
+        (None, Some(req_pk)) => Some(req_pk),
+        (None, None) => None,
+    };
+
+    let cached_node_key = {
         let reg = shared.registry.read().await;
         reg.nodes.get(&target).and_then(|n| n.node_public_key)
     };
+
+    // Fail-closed BEFORE opening a stream if target's already-authenticated Ed25519 key mismatches the pin.
+    if let (Some(expected_pk), Some(cached_pk)) = (explicit_expected_key, cached_node_key)
+        && !bool::from(expected_pk.as_bytes().ct_eq(cached_pk.as_bytes()))
+    {
+        return Err(ClientError::PolicyViolation(format!(
+            "target peer {target} Ed25519 identity key does not match pinned --node-pubkey"
+        )));
+    }
+
+    let pinned_node_key = explicit_expected_key.or(cached_node_key);
     let ctx = HandshakeContext {
         channel_id: shared.channel_id.clone(),
         hub_pin_bytes: shared.hub_pin_bytes,
@@ -999,13 +1128,27 @@ async fn open_authenticated_stream_session(
     )
     .await?;
 
+    // Defense-in-depth constant-time verification against `expected_node_key` BEFORE any plaintext payload is sent.
+    if let Some(expected_pk) = explicit_expected_key {
+        let matched = session
+            .remote_identity()
+            .is_some_and(|actual_pk| bool::from(expected_pk.as_bytes().ct_eq(actual_pk.as_bytes())));
+        if !matched {
+            session.shutdown().await;
+            return Err(ClientError::PolicyViolation(format!(
+                "target peer {target} Ed25519 identity key does not match pinned --node-pubkey"
+            )));
+        }
+    }
+
     if let Some(node_pk) = session.remote_identity() {
         let sas_opt = session.connection_sas().map(ToString::to_string);
         let mut reg = shared.registry.write().await;
         if let Some(node) = reg.nodes.get_mut(&target) {
             if let Some(existing) = node.node_public_key
-                && !existing.ct_eq(&node_pk)
+                && !bool::from(existing.as_bytes().ct_eq(node_pk.as_bytes()))
             {
+                session.shutdown().await;
                 return Err(ClientError::PolicyViolation(format!(
                     "possible Hub MITM detected: peer {target} changed Node Ed25519 identity key"
                 )));
@@ -1024,10 +1167,12 @@ async fn open_authenticated_stream_session(
 async fn open_isolated_command_session(
     shared: &DaemonShared,
     target: PeerId,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<E2eStreamSession, ClientError> {
-    open_authenticated_stream_session(shared, target, StreamType::Command).await
+    open_authenticated_stream_session(shared, target, StreamType::Command, expected_node_key).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_mux_exec(
     shared: &Arc<DaemonShared>,
     peer: Option<u32>,
@@ -1035,10 +1180,11 @@ async fn execute_mux_exec(
     wait_secs: u64,
     shell: ShellType,
     command: String,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<ExecResult, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
-    let mut session = open_isolated_command_session(shared, target).await?;
+    let mut session = open_isolated_command_session(shared, target, expected_node_key).await?;
     session
         .send_msg(&E2eMsg::ExecRequest { id, shell, command })
         .await?;
@@ -1075,10 +1221,11 @@ async fn execute_mux_fs_ls(
     node: Option<String>,
     wait_secs: u64,
     path: String,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<Vec<FsEntry>, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
-    let mut session = open_isolated_command_session(shared, target).await?;
+    let mut session = open_isolated_command_session(shared, target, expected_node_key).await?;
     session.send_msg(&E2eMsg::FsListRequest { id, path }).await?;
     let reply = session.recv_msg().await?;
     session.shutdown().await;
@@ -1095,6 +1242,7 @@ async fn execute_mux_fs_ls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_mux_fs_read(
     shared: &Arc<DaemonShared>,
     peer: Option<u32>,
@@ -1103,10 +1251,11 @@ async fn execute_mux_fs_read(
     path: String,
     offset: u64,
     max_bytes: u32,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<(Vec<u8>, bool), ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
-    let mut session = open_isolated_command_session(shared, target).await?;
+    let mut session = open_isolated_command_session(shared, target, expected_node_key).await?;
     session
         .send_msg(&E2eMsg::FsReadRequest {
             id,
@@ -1139,10 +1288,11 @@ async fn execute_mux_fs_write(
     path: String,
     data: Vec<u8>,
     append: bool,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<u64, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
-    let mut session = open_isolated_command_session(shared, target).await?;
+    let mut session = open_isolated_command_session(shared, target, expected_node_key).await?;
     session
         .send_msg(&E2eMsg::FsWriteRequest {
             id,
@@ -1176,10 +1326,16 @@ async fn execute_mux_pull(
     local_path: &Path,
     no_compress: bool,
     max_transfer_bytes: Option<u64>,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
-    let mut session =
-        open_authenticated_stream_session(shared, target, StreamType::FileTransfer).await?;
+    let mut session = open_authenticated_stream_session(
+        shared,
+        target,
+        StreamType::FileTransfer,
+        expected_node_key,
+    )
+    .await?;
     let result = pull_file_over_session_with_options(
         &mut session,
         remote_path,
@@ -1208,13 +1364,19 @@ async fn execute_mux_push(
     chunk_size: Option<usize>,
     no_compress: bool,
     max_transfer_bytes: Option<u64>,
+    expected_node_key: Option<IdentityPublicKey>,
 ) -> Result<TransferReport, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let effective_chunk = chunk_size
         .unwrap_or(shared.default_chunk_size)
         .max(1024);
-    let mut session =
-        open_authenticated_stream_session(shared, target, StreamType::FileTransfer).await?;
+    let mut session = open_authenticated_stream_session(
+        shared,
+        target,
+        StreamType::FileTransfer,
+        expected_node_key,
+    )
+    .await?;
     let result = push_file_over_session_with_options(
         &mut session,
         local_path,

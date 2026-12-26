@@ -22,7 +22,10 @@ pub mod session;
 pub mod transfer;
 
 pub use adapters::HubRelayTransport;
-pub use client::{HUB_VISIBLE_SECURITY_NOTICE, OrbinvexaClient};
+pub use client::{
+    HUB_VISIBLE_SECURITY_NOTICE, MAX_PEER_NICKNAME_LEN, MAX_VERIFIED_NICKNAMES, OrbinvexaClient,
+    validate_peer_nickname,
+};
 pub use config::{
     ClientCliOverrides, ClientConfigSection, ClientFileConfig, DEFAULT_NODE_IDLE_TIMEOUT_SECS,
     DEFAULT_NODE_TTL_SECS, ResolvedClientSettings, resolve_client_settings,
