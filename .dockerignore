@@ -1,14 +1,15 @@
-# Hidden dotfiles & internal metadata (excludes .git, .env*, and nested dot-directories)
+# Hidden dotfiles & version control (excludes .git, .env*, and nested dot-directories)
 .*
 **/.*
 .git
-rules
 
 # Docs & test suites (not needed to build orbinvexa-hub)
 documents
 test
 
 # Rust build artifacts & binaries
+target
+src/target
 **/target
 **/*.pdb
 **/*.exe
