@@ -342,7 +342,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64",
@@ -792,7 +792,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orbinvexa-hub"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "base64",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "bincode",
