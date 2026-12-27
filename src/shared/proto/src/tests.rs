@@ -301,7 +301,15 @@ fn e2e_msg_all_variants_roundtrip() {
             id: 1,
             shell: ShellType::PowerShell,
             command: "Get-Process".to_string(),
+            timeout_secs: Some(300),
         },
+        E2eMsg::ExecRequest {
+            id: 2,
+            shell: ShellType::Bash,
+            command: "sleep 1".to_string(),
+            timeout_secs: None,
+        },
+        E2eMsg::ExecHeartbeat { id: 1 },
         E2eMsg::ExecResponse {
             id: 1,
             stdout: "ok\n".to_string(),
@@ -445,9 +453,14 @@ fn channel_id_validation_and_sensitive_debug_redaction() {
         id: 7,
         shell: ShellType::Bash,
         command: "cat /etc/shadow".to_string(),
+        timeout_secs: Some(60),
     };
     let e2e_dbg = format!("{e2e:?}");
     assert!(!e2e_dbg.contains("/etc/shadow"));
+    assert!(e2e_dbg.contains("timeout_secs"));
+
+    let hb = E2eMsg::ExecHeartbeat { id: 7 };
+    assert!(format!("{hb:?}").contains("ExecHeartbeat"));
 
     let prof = E2eMsg::PeerProfile {
         nickname: "SECRET_NODE_NAME".to_string(),
@@ -653,4 +666,26 @@ fn invite_key_v1_and_v2_backward_compat_and_e2e_handshake_v2_roundtrip() {
     };
     let wire = encode_e2e(&init_v2).expect("encode HandshakeInitV2");
     assert_eq!(decode_e2e(&wire).expect("decode HandshakeInitV2"), init_v2);
+}
+
+#[test]
+fn exec_request_legacy_wire_without_timeout_decodes_with_default_none() {
+    // Legacy ExecRequest (variant index 3) without trailing `timeout_secs: Option<u64>`:
+    // [variant: u32 LE = 3][id: u64 LE = 9][shell: u32 LE = 1 (Bash)][cmd_len: u64 LE = 2]["id"]
+    let mut legacy = Vec::new();
+    legacy.extend_from_slice(&3u32.to_le_bytes());
+    legacy.extend_from_slice(&9u64.to_le_bytes());
+    legacy.extend_from_slice(&1u32.to_le_bytes()); // ShellType::Bash
+    legacy.extend_from_slice(&2u64.to_le_bytes());
+    legacy.extend_from_slice(b"id");
+
+    assert_eq!(
+        decode_e2e(&legacy).expect("decode legacy ExecRequest"),
+        E2eMsg::ExecRequest {
+            id: 9,
+            shell: ShellType::Bash,
+            command: "id".to_string(),
+            timeout_secs: None,
+        }
+    );
 }

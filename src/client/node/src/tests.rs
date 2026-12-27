@@ -260,6 +260,7 @@ async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
                 max_transfer_bytes: 0,
                 root_dir: None,
                 handshake_timeout: None,
+                exec_heartbeat_interval: None,
             },
             rx1,
         ),
@@ -291,6 +292,7 @@ async fn node_self_protection_ttl_and_idle_timeout_clean_exit() {
                 max_transfer_bytes: 0,
                 root_dir: None,
                 handshake_timeout: None,
+                exec_heartbeat_interval: None,
             },
             rx2,
         ),
@@ -540,6 +542,7 @@ async fn orbx11_preauth_unauthenticated_streams_do_not_reset_idle_timeout_and_st
                 max_transfer_bytes: 0,
                 root_dir: None,
                 handshake_timeout: Some(Duration::from_millis(120)),
+                exec_heartbeat_interval: None,
             },
             sh_rx,
         ),
@@ -569,6 +572,7 @@ async fn orbx11_preauth_unauthenticated_streams_do_not_reset_idle_timeout_and_st
             max_transfer_bytes: 0,
             root_dir: None,
             handshake_timeout: Some(Duration::from_millis(120)),
+            exec_heartbeat_interval: None,
         },
         sh_rx2,
     ));
@@ -589,4 +593,457 @@ async fn orbx11_preauth_unauthenticated_streams_do_not_reset_idle_timeout_and_st
     let _ = sh_tx2.send(true);
     let exit = node_handle.await.expect("join").expect("clean shutdown");
     assert_eq!(exit, NodeExitReason::ShutdownSignal);
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .expect("tasklist");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.contains(&format!(",\"{pid}\","))
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Signal 0 performs an existence check without delivering a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+async fn wait_until_process_exits(pid: u32, max_wait: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn exec_streaming_emits_encrypted_heartbeats_and_delivers_final_response() {
+    use orbinvexa_client_core::{E2eStreamSession, RelayStream};
+    use proto::{PeerId, StreamType};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::exec::{ExecOptions, execute_command_streaming};
+
+    let (a_w, a_r) = tokio::io::duplex(64 * 1024);
+    let (b_w, b_r) = tokio::io::duplex(64 * 1024);
+    let client_stream = RelayStream::new(a_w, b_r);
+    let node_stream = RelayStream::new(b_w, a_r);
+
+    let activity_ticks = Arc::new(AtomicUsize::new(0));
+    let activity_ref = Arc::clone(&activity_ticks);
+
+    let node_task = tokio::spawn(async move {
+        let mut node_session =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::Command, node_stream)
+                .await
+                .expect("node accept");
+
+        let req = node_session
+            .recv_msg()
+            .await
+            .expect("node recv")
+            .expect("some req");
+        let (id, shell, command, timeout_secs) = match req {
+            E2eMsg::ExecRequest {
+                id,
+                shell,
+                command,
+                timeout_secs,
+            } => (id, shell, command, timeout_secs),
+            other => panic!("expected ExecRequest, got {other:?}"),
+        };
+
+        let opts = ExecOptions {
+            timeout: crate::exec::resolve_exec_timeout(timeout_secs),
+            ..ExecOptions::default()
+        };
+        let resp = execute_command_streaming(
+            &mut node_session,
+            id,
+            shell,
+            command,
+            opts,
+            Duration::from_millis(60),
+            || {
+                activity_ref.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("streaming exec ok")
+        .expect("exec response present");
+
+        node_session.send_msg(&resp).await.expect("send final resp");
+        node_session.shutdown().await;
+    });
+
+    let mut client_session =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::Command, client_stream)
+            .await
+            .expect("client connect");
+
+    #[cfg(windows)]
+    let (shell, cmd) = (
+        ShellType::PowerShell,
+        "Start-Sleep -Milliseconds 350; Write-Output 'heartbeat-done'".to_string(),
+    );
+    #[cfg(not(windows))]
+    let (shell, cmd) = (
+        ShellType::Sh,
+        "sleep 0.35 && printf 'heartbeat-done'".to_string(),
+    );
+
+    client_session
+        .send_msg(&E2eMsg::ExecRequest {
+            id: 77,
+            shell,
+            command: cmd,
+            timeout_secs: Some(30),
+        })
+        .await
+        .expect("send exec req");
+
+    let mut heartbeats_seen = 0usize;
+    let final_msg = loop {
+        match client_session
+            .recv_msg()
+            .await
+            .expect("client recv")
+            .expect("some msg")
+        {
+            E2eMsg::ExecHeartbeat { id } => {
+                assert_eq!(id, 77);
+                heartbeats_seen += 1;
+                // Also reply once with a client-side heartbeat to verify bidirectional keep-alive.
+                if heartbeats_seen == 1 {
+                    client_session
+                        .send_msg(&E2eMsg::ExecHeartbeat { id: 77 })
+                        .await
+                        .expect("send client heartbeat");
+                }
+            }
+            other => break other,
+        }
+    };
+
+    assert!(
+        heartbeats_seen >= 2,
+        "expected >= 2 encrypted ExecHeartbeat frames during long command, saw {heartbeats_seen}"
+    );
+    assert!(
+        activity_ticks.load(Ordering::SeqCst) >= 2,
+        "node heartbeat loop must mark activity"
+    );
+    match final_msg {
+        E2eMsg::ExecResponse {
+            id,
+            stdout,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(id, 77);
+            assert_eq!(exit_code, 0);
+            assert!(
+                stdout.contains("heartbeat-done"),
+                "expected final stdout, got: {stdout:?}"
+            );
+        }
+        other => panic!("expected ExecResponse, got {other:?}"),
+    }
+
+    node_task.await.expect("node task ok");
+}
+
+#[tokio::test]
+async fn exec_timeout_kills_sleeping_command_and_terminates_child_tree() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use crate::exec::{ExecOptions, execute_command_with_options, resolve_exec_timeout};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid_file = std::env::temp_dir().join(format!(
+        "orbinvexa_exec_timeout_pid_{}_{nanos}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+
+    #[cfg(windows)]
+    let (shell, cmd) = {
+        let escaped = pid_file.to_string_lossy().replace('\'', "''");
+        (
+            ShellType::PowerShell,
+            format!(
+                "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; \
+                 [System.IO.File]::WriteAllText('{escaped}', [string]$p.Id); \
+                 $p.WaitForExit()"
+            ),
+        )
+    };
+    #[cfg(not(windows))]
+    let (shell, cmd) = {
+        let escaped = pid_file.to_string_lossy().replace('\'', "'\\''");
+        (
+            ShellType::Sh,
+            format!("sleep 30 & printf '%s' \"$!\" > '{escaped}'; wait"),
+        )
+    };
+
+    let started = Instant::now();
+    let resp = execute_command_with_options(
+        88,
+        shell,
+        cmd,
+        ExecOptions {
+            timeout: resolve_exec_timeout(Some(1)),
+            ..ExecOptions::default()
+        },
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    match resp {
+        E2eMsg::Error { id, code, msg } => {
+            assert_eq!(id, Some(88));
+            assert_eq!(code, ErrorCode::Timeout);
+            assert!(
+                msg.contains("timed out"),
+                "expected clear timeout message, got: {msg:?}"
+            );
+        }
+        other => panic!("expected ErrorCode::Timeout, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "timed-out command took too long to terminate: {elapsed:?}"
+    );
+
+    let pid_raw = std::fs::read_to_string(&pid_file)
+        .expect("grandchild process must write its PID before timeout fires");
+    let grandchild_pid: u32 = pid_raw.trim().parse().expect("valid numeric grandchild pid");
+    assert!(
+        wait_until_process_exits(grandchild_pid, Duration::from_secs(3)).await,
+        "grandchild process (pid={grandchild_pid}) must be terminated after exec timeout"
+    );
+
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[tokio::test]
+async fn exec_stream_close_cancels_command_and_terminates_child_tree() {
+    use orbinvexa_client_core::{E2eStreamSession, RelayStream};
+    use proto::{PeerId, StreamType};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use crate::exec::{ExecOptions, execute_command_streaming, resolve_exec_timeout};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid_file = std::env::temp_dir().join(format!(
+        "orbinvexa_exec_cancel_pid_{}_{nanos}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+
+    let (a_w, a_r) = tokio::io::duplex(64 * 1024);
+    let (b_w, b_r) = tokio::io::duplex(64 * 1024);
+    let client_stream = RelayStream::new(a_w, b_r);
+    let node_stream = RelayStream::new(b_w, a_r);
+
+    let node_task = tokio::spawn(async move {
+        let mut node_session =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::Command, node_stream)
+                .await
+                .expect("node accept");
+        let (id, shell, command, timeout_secs) = match node_session
+            .recv_msg()
+            .await
+            .expect("recv")
+            .expect("some")
+        {
+            E2eMsg::ExecRequest {
+                id,
+                shell,
+                command,
+                timeout_secs,
+            } => (id, shell, command, timeout_secs),
+            other => panic!("expected ExecRequest, got {other:?}"),
+        };
+
+        execute_command_streaming(
+            &mut node_session,
+            id,
+            shell,
+            command,
+            ExecOptions {
+                timeout: resolve_exec_timeout(timeout_secs),
+                ..ExecOptions::default()
+            },
+            Duration::from_millis(100),
+            || {},
+        )
+        .await
+    });
+
+    let mut client_session =
+        E2eStreamSession::connect_initiator(PeerId::new(2), StreamType::Command, client_stream)
+            .await
+            .expect("client connect");
+
+    #[cfg(windows)]
+    let (shell, cmd) = {
+        let escaped = pid_file.to_string_lossy().replace('\'', "''");
+        (
+            ShellType::PowerShell,
+            format!(
+                "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; \
+                 [System.IO.File]::WriteAllText('{escaped}', [string]$p.Id); \
+                 $p.WaitForExit()"
+            ),
+        )
+    };
+    #[cfg(not(windows))]
+    let (shell, cmd) = {
+        let escaped = pid_file.to_string_lossy().replace('\'', "'\\''");
+        (
+            ShellType::Sh,
+            format!("sleep 30 & printf '%s' \"$!\" > '{escaped}'; wait"),
+        )
+    };
+
+    // Unlimited timeout (`Some(0)`) so ONLY client disconnect can stop the command.
+    client_session
+        .send_msg(&E2eMsg::ExecRequest {
+            id: 89,
+            shell,
+            command: cmd,
+            timeout_secs: Some(0),
+        })
+        .await
+        .expect("send req");
+
+    // Wait until the grandchild PID file appears and confirm the grandchild is alive.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let grandchild_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grandchild PID file was not written in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        is_process_alive(grandchild_pid),
+        "grandchild process must be running before cancellation"
+    );
+
+    // Simulate client cancellation / Ctrl-C by shutting down & dropping the stream.
+    client_session.shutdown().await;
+
+    let node_res = tokio::time::timeout(Duration::from_secs(5), node_task)
+        .await
+        .expect("node must stop promptly on client stream close")
+        .expect("node task join")
+        .expect("clean cancellation result");
+    assert!(
+        node_res.is_none(),
+        "cancelled exec should return Ok(None), got {node_res:?}"
+    );
+    assert!(
+        wait_until_process_exits(grandchild_pid, Duration::from_secs(3)).await,
+        "grandchild process (pid={grandchild_pid}) must be terminated on stream cancellation"
+    );
+
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[tokio::test]
+async fn exec_caps_oversized_stdout_without_pipe_deadlock_below_e2e_frame_limit() {
+    use crypto::{DhKeyPair, RatchetSession};
+    use orbinvexa_client_core::adapters::framing::MAX_E2E_FRAME_BYTES;
+
+    use crate::exec::{MAX_EXEC_OUTPUT_BYTES_PER_STREAM, execute_command};
+
+    // Emit 4 MiB (> 3 MiB per-stream cap, and far larger than OS pipe buffers) to prove
+    // concurrent draining prevents pipe deadlock and final encrypted frame stays < 8 MiB.
+    #[cfg(windows)]
+    let resp = execute_command(
+        99,
+        ShellType::PowerShell,
+        "[Console]::Out.Write(('A' * 4194304))".to_string(),
+    )
+    .await;
+    #[cfg(not(windows))]
+    let resp = execute_command(
+        99,
+        ShellType::Sh,
+        "dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\\0' 'A'".to_string(),
+    )
+    .await;
+
+    match &resp {
+        E2eMsg::ExecResponse {
+            id,
+            stdout,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(*id, 99);
+            assert_eq!(*exit_code, 0);
+            assert!(
+                stdout.len() <= MAX_EXEC_OUTPUT_BYTES_PER_STREAM,
+                "stdout length {} exceeded per-stream cap {}",
+                stdout.len(),
+                MAX_EXEC_OUTPUT_BYTES_PER_STREAM
+            );
+            assert!(
+                stdout.contains("[output truncated at"),
+                "expected truncation marker at end of stdout"
+            );
+        }
+        other => panic!("expected capped ExecResponse, got {other:?}"),
+    }
+
+    // Verify full bincode + Double Ratchet encrypted wire frame stays strictly below MAX_E2E_FRAME_BYTES (8 MiB).
+    let encoded = proto::encode_e2e(&resp).expect("encode capped ExecResponse");
+    let init_kp = DhKeyPair::generate();
+    let resp_kp = DhKeyPair::generate();
+    let shared = init_kp
+        .diffie_hellman(&resp_kp.public_key())
+        .expect("dh");
+    let mut ratchet = RatchetSession::init_initiator(shared, resp_kp.public_key()).expect("ratchet");
+    let encrypted = ratchet
+        .encrypt(&encoded, &[proto::StreamType::Command.as_u8()])
+        .expect("encrypt");
+    let wire = encrypted.to_bytes();
+    assert!(
+        wire.len() < MAX_E2E_FRAME_BYTES,
+        "encrypted ExecResponse ({} bytes) must stay strictly below MAX_E2E_FRAME_BYTES ({})",
+        wire.len(),
+        MAX_E2E_FRAME_BYTES
+    );
 }

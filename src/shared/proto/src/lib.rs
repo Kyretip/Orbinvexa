@@ -21,7 +21,7 @@ pub use codec::{
     encode_control, encode_e2e,
 };
 pub use control::{ControlMsg, NicknamePolicy, PeerRole, default_evict_idle_under_pressure};
-pub use e2e::{E2eMsg, FsEntry, ShellType};
+pub use e2e::{DEFAULT_EXEC_TIMEOUT_SECS, E2eMsg, FsEntry, ShellType};
 pub use envelope::{ENVELOPE_HEADER_LEN, Envelope, StreamType};
 pub use error::{ErrorCode, ProtoError};
 pub use invite::{

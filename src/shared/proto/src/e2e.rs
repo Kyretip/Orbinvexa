@@ -8,6 +8,9 @@ use std::fmt;
 
 use crate::error::ErrorCode;
 
+/// Default remote command execution timeout in seconds (5 minutes).
+pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
+
 /// Fixed 64-byte serde helper for Ed25519 signatures (fixed tuple encoding = 64 raw bytes in bincode).
 mod serde_sig64 {
     use serde::de::{self, SeqAccess, Visitor};
@@ -88,6 +91,9 @@ pub enum E2eMsg {
         id: u64,
         shell: ShellType,
         command: String,
+        /// Optional execution timeout in seconds (`None` = default 300s, `Some(0)` = unlimited).
+        #[serde(default)]
+        timeout_secs: Option<u64>,
     },
 
     /// Remote command execution result.
@@ -190,6 +196,10 @@ pub enum E2eMsg {
         #[serde(with = "serde_sig64")]
         signature: [u8; 64],
     },
+
+    /// Encrypted E2E keep-alive heartbeat exchanged periodically during long-running
+    /// `ExecRequest` execution so Hub's blind-relay inactivity timeout never resets active streams.
+    ExecHeartbeat { id: u64 },
 }
 
 impl fmt::Debug for E2eMsg {
@@ -207,10 +217,16 @@ impl fmt::Debug for E2eMsg {
                 .debug_struct("PeerProfile")
                 .field("nickname", &"[REDACTED]")
                 .finish(),
-            Self::ExecRequest { id, shell, .. } => f
+            Self::ExecRequest {
+                id,
+                shell,
+                timeout_secs,
+                ..
+            } => f
                 .debug_struct("ExecRequest")
                 .field("id", id)
                 .field("shell", shell)
+                .field("timeout_secs", timeout_secs)
                 .field("command", &"[REDACTED]")
                 .finish(),
             Self::ExecResponse {
@@ -324,6 +340,10 @@ impl fmt::Debug for E2eMsg {
                 .field("ephemeral_public_key", &"[32 bytes]")
                 .field("node_public_key", &"[32 bytes]")
                 .field("signature", &"[64 bytes]")
+                .finish(),
+            Self::ExecHeartbeat { id } => f
+                .debug_struct("ExecHeartbeat")
+                .field("id", id)
                 .finish(),
         }
     }

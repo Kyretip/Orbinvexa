@@ -273,6 +273,10 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliShell::Powershell)]
         shell: CliShell,
 
+        /// Maximum execution time in seconds (default: 300; 0 = unlimited).
+        #[arg(long, default_value_t = proto::DEFAULT_EXEC_TIMEOUT_SECS)]
+        timeout: u64,
+
         /// Command string to execute.
         command: String,
     },
@@ -599,7 +603,11 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
 
             let daemon_cmd = std::mem::replace(&mut cli.command, Commands::Status);
             return match daemon_cmd {
-                Commands::Exec { shell, command } => {
+                Commands::Exec {
+                    shell,
+                    timeout,
+                    command,
+                } => {
                     let ipc_cmd = make_ipc_exec(
                         cli.peer,
                         target_node,
@@ -607,6 +615,7 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
                         shell.into(),
                         command,
                         expected_node_key,
+                        Some(timeout),
                     );
                     execute_via_daemon(&active_state, ipc_cmd, started).await
                 }
@@ -817,9 +826,15 @@ async fn run_cli(mut cli: Cli) -> Result<AgentJsonOutput, ClientError> {
             }
             Ok(out)
         }
-        Commands::Exec { shell, command } => {
+        Commands::Exec {
+            shell,
+            timeout,
+            command,
+        } => {
             let target = join_and_resolve_node(&mut client, &resolved, cli.peer).await?;
-            let res = client.exec(target, shell.into(), command).await?;
+            let res = client
+                .exec_with_timeout(target, shell.into(), command, Some(timeout))
+                .await?;
             Ok(AgentJsonOutput::success(
                 res.stdout,
                 res.stderr,
@@ -1082,6 +1097,29 @@ mod tests {
         assert!(!zero_exec.no_daemon);
         assert_eq!(zero_exec.node.as_deref(), Some("worker-01"));
         assert!(zero_exec.channel.is_none());
+        assert!(matches!(
+            zero_exec.command,
+            Commands::Exec {
+                timeout: 300,
+                ..
+            }
+        ));
+
+        // `exec --timeout <SECS>` explicit and unlimited (`0`)
+        let custom_timeout_exec =
+            Cli::try_parse_from(["orbinvexa", "exec", "--timeout", "45", "echo hi"])
+                .expect("parse exec --timeout 45");
+        assert!(matches!(
+            custom_timeout_exec.command,
+            Commands::Exec { timeout: 45, .. }
+        ));
+        let unlimited_timeout_exec =
+            Cli::try_parse_from(["orbinvexa", "exec", "--timeout", "0", "echo forever"])
+                .expect("parse exec --timeout 0");
+        assert!(matches!(
+            unlimited_timeout_exec.command,
+            Commands::Exec { timeout: 0, .. }
+        ));
 
         // `up --create-channel` (foreground by default; `-d`/`--detach` opt-in; `--no-channel-password`; `--session-ttl`)
         let up_cmd = Cli::try_parse_from([

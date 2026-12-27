@@ -197,6 +197,8 @@ pub enum IpcCommand {
         command: String,
         #[serde(default)]
         expected_node_key: Option<[u8; 32]>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
     },
     /// List directory entries on a target Node.
     FsList {

@@ -40,7 +40,7 @@ pub use identity_store::{
     resolve_hub_pin_bytes, resolve_identity_key_path, secure_purge_identity_key,
 };
 pub use ports::{IncomingRelayStream, RelayStream, TransportPort};
-pub use session::{E2eStreamSession, HandshakeContext};
+pub use session::{E2eStreamSession, EXEC_HEARTBEAT_INTERVAL, HandshakeContext};
 pub use transfer::{
     COMPRESSION_MIN_FILE_BYTES, IncomingTransferPolicy, MAX_TRANSFER_CHUNK_BYTES, TransferOptions,
     handle_incoming_transfer, handle_incoming_transfer_with_options, hash_local_file,

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tracing::{debug, info, warn};
@@ -40,7 +40,7 @@ use crate::domain::{
 use crate::error::ClientError;
 use crate::identity_store::resolve_hub_pin_bytes;
 use crate::ports::TransportPort;
-use crate::session::{E2eStreamSession, HandshakeContext};
+use crate::session::{E2eStreamSession, EXEC_HEARTBEAT_INTERVAL, HandshakeContext};
 use crate::transfer::{
     TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
 };
@@ -768,9 +768,20 @@ async fn handle_ipc_connection(
 
     let is_shutdown = matches!(command, IpcCommand::Shutdown | IpcCommand::ShutdownLeave);
     let close_channel = !matches!(command, IpcCommand::ShutdownLeave);
-    let response = dispatch_ipc_command(&shared, command).await;
-    let _ = write_ipc_frame(&mut stream, &response).await;
-    let _ = stream.shutdown().await;
+    let (mut ipc_read, mut ipc_write) = stream.into_split();
+    let response = if is_shutdown {
+        dispatch_ipc_command(&shared, command).await
+    } else {
+        tokio::select! {
+            resp = dispatch_ipc_command(&shared, command) => resp,
+            _ = wait_ipc_disconnect(&mut ipc_read) => {
+                debug!("local IPC client disconnected before completion; cancelling active stream");
+                return;
+            }
+        }
+    };
+    let _ = write_ipc_frame(&mut ipc_write, &response).await;
+    let _ = ipc_write.shutdown().await;
 
     if is_shutdown {
         shared
@@ -778,6 +789,16 @@ async fn handle_ipc_connection(
             .store(close_channel, Ordering::Release);
         cleanup_owned_state_file(&shared.state_file, shared.pid, shared.ipc_addr);
         let _ = shared.shutdown_tx.send(true);
+    }
+}
+
+async fn wait_ipc_disconnect(reader: &mut tokio::net::tcp::OwnedReadHalf) {
+    let mut buf = [0u8; 1];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
     }
 }
 
@@ -793,6 +814,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             shell,
             command,
             expected_node_key,
+            timeout_secs,
         } => match execute_mux_exec(
             shared,
             peer,
@@ -801,6 +823,7 @@ async fn dispatch_ipc_command(shared: &Arc<DaemonShared>, cmd: IpcCommand) -> Ip
             shell,
             command,
             expected_node_key.map(IdentityPublicKey::new),
+            timeout_secs,
         )
         .await
         {
@@ -1181,14 +1204,22 @@ async fn execute_mux_exec(
     shell: ShellType,
     command: String,
     expected_node_key: Option<IdentityPublicKey>,
+    timeout_secs: Option<u64>,
 ) -> Result<ExecResult, ClientError> {
     let target = resolve_target_peer(shared, peer, node, wait_secs).await?;
     let id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
     let mut session = open_isolated_command_session(shared, target, expected_node_key).await?;
     session
-        .send_msg(&E2eMsg::ExecRequest { id, shell, command })
+        .send_msg(&E2eMsg::ExecRequest {
+            id,
+            shell,
+            command,
+            timeout_secs,
+        })
         .await?;
-    let reply = session.recv_msg().await?;
+    let reply = session
+        .recv_exec_response_with_heartbeat(id, EXEC_HEARTBEAT_INTERVAL)
+        .await?;
     session.shutdown().await;
 
     match reply {
