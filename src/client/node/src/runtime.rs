@@ -260,8 +260,11 @@ async fn run_node_with_client(
         }
     });
 
-    // Main incoming blind-relayed E2E stream accept loop with local TTL & idle self-protection.
-    let exit_reason = loop {
+    let (tamper_tx, mut tamper_rx) = watch::channel(false);
+
+    // Main incoming blind-relayed E2E stream accept loop with local TTL, idle self-protection,
+    // and post-auth E2E tamper/replay fail-closed tripwire.
+    let exit_result: Result<NodeExitReason, ClientError> = loop {
         let now_elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let idle_deadline = idle_timeout.map(|timeout| {
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
@@ -272,9 +275,18 @@ async fn run_node_with_client(
 
         tokio::select! {
             biased;
+            changed = tamper_rx.changed() => {
+                if changed.is_ok() && *tamper_rx.borrow() {
+                    warn!("active Hub E2E tampering/replay detected on authenticated stream; failing closed");
+                    break Err(ClientError::PolicyViolation(
+                        "active Hub E2E tampering/replay detected on authenticated stream; failing closed"
+                            .into(),
+                    ));
+                }
+            }
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    break NodeExitReason::ShutdownSignal;
+                    break Ok(NodeExitReason::ShutdownSignal);
                 }
             }
             _ = async {
@@ -284,7 +296,7 @@ async fn run_node_with_client(
                 }
             } => {
                 info!("node maximum session TTL reached; shutting down cleanly");
-                break NodeExitReason::TtlExpired;
+                break Ok(NodeExitReason::TtlExpired);
             }
             _ = async {
                 match idle_deadline {
@@ -302,7 +314,7 @@ async fn run_node_with_client(
                         idle_ms = idle_for.as_millis() as u64,
                         "node idle inactivity timeout reached with no E2E activity; shutting down cleanly"
                     );
-                    break NodeExitReason::IdleTimeout;
+                    break Ok(NodeExitReason::IdleTimeout);
                 }
             }
             incoming_res = transport.accept_relay_stream() => {
@@ -316,6 +328,7 @@ async fn run_node_with_client(
                         let ctx_ref = Arc::clone(&handshake_ctx);
                         let id_ref = Arc::clone(&node_identity);
                         let root_ref = Arc::clone(&root_dir);
+                        let tamper_ref = tamper_tx.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_incoming_stream(
                                 incoming,
@@ -330,6 +343,7 @@ async fn run_node_with_client(
                                 exec_heartbeat_interval,
                                 started_at,
                                 activity_ref,
+                                tamper_ref,
                             )
                             .await
                             {
@@ -339,11 +353,11 @@ async fn run_node_with_client(
                     }
                     Ok(None) => {
                         info!("hub QUIC connection closed");
-                        break NodeExitReason::HubDisconnected;
+                        break Ok(NodeExitReason::HubDisconnected);
                     }
                     Err(err) => {
                         warn!("accept relay stream error: {err}");
-                        break NodeExitReason::HubDisconnected;
+                        break Ok(NodeExitReason::HubDisconnected);
                     }
                 }
             }
@@ -352,7 +366,7 @@ async fn run_node_with_client(
 
     ctrl_handle.abort();
     client.close();
-    Ok(exit_reason)
+    exit_result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,6 +383,7 @@ async fn handle_incoming_stream(
     exec_heartbeat_interval: Duration,
     started_at: Instant,
     last_activity_ms: Arc<AtomicU64>,
+    tamper_tx: watch::Sender<bool>,
 ) -> Result<(), ClientError> {
     // ORBX-11: Bound handshake duration (default 5s) so stalled handshakes cannot exhaust stream slots.
     let mut session = match expected_controller_key {
@@ -421,78 +436,97 @@ async fn handle_incoming_stream(
         );
     }
 
-    match incoming.stream_type {
-        StreamType::Command => {
-            while let Some(msg) = session.recv_msg().await? {
-                mark_activity();
-                match msg {
-                    E2eMsg::ExecHeartbeat { .. } => {
-                        // In-flight keep-alive heartbeat arriving after a prior ExecResponse; ignore.
-                        continue;
-                    }
-                    E2eMsg::ExecRequest {
-                        id,
-                        shell,
-                        command,
-                        timeout_secs,
-                    } => {
-                        let options = ExecOptions {
-                            timeout: resolve_exec_timeout(timeout_secs),
-                            ..ExecOptions::default()
-                        };
-                        match execute_command_streaming(
-                            &mut session,
+    // Post-auth active E2E stream phase: any AEAD authentication failure or replay violation
+    // (`ClientError::Crypto(_)`) indicates active Hub tampering on an authenticated stream
+    // and trips the fail-closed shutdown signal.
+    let post_auth_result: Result<(), ClientError> = async {
+        match incoming.stream_type {
+            StreamType::Command => {
+                while let Some(msg) = session.recv_msg().await? {
+                    mark_activity();
+                    match msg {
+                        E2eMsg::ExecHeartbeat { .. } => {
+                            // In-flight keep-alive heartbeat arriving after a prior ExecResponse; ignore.
+                            continue;
+                        }
+                        E2eMsg::ExecRequest {
                             id,
                             shell,
                             command,
-                            options,
-                            exec_heartbeat_interval,
-                            &mark_activity,
-                        )
-                        .await?
-                        {
-                            Some(response) => {
-                                session.send_msg(&response).await?;
-                                mark_activity();
-                            }
-                            None => {
-                                // Peer closed/cancelled the stream during exec; child tree cleaned up.
-                                break;
+                            timeout_secs,
+                        } => {
+                            let options = ExecOptions {
+                                timeout: resolve_exec_timeout(timeout_secs),
+                                ..ExecOptions::default()
+                            };
+                            match execute_command_streaming(
+                                &mut session,
+                                id,
+                                shell,
+                                command,
+                                options,
+                                exec_heartbeat_interval,
+                                &mark_activity,
+                            )
+                            .await?
+                            {
+                                Some(response) => {
+                                    session.send_msg(&response).await?;
+                                    mark_activity();
+                                }
+                                None => {
+                                    // Peer closed/cancelled the stream during exec; child tree cleaned up.
+                                    break;
+                                }
                             }
                         }
-                    }
-                    other => {
-                        let response =
-                            dispatch_command_msg(other, node_name.as_deref(), Arc::clone(&root_dir))
-                                .await;
-                        session.send_msg(&response).await?;
-                        mark_activity();
+                        other => {
+                            let response =
+                                dispatch_command_msg(other, node_name.as_deref(), Arc::clone(&root_dir))
+                                    .await;
+                            session.send_msg(&response).await?;
+                            mark_activity();
+                        }
                     }
                 }
             }
-        }
-        StreamType::FileTransfer => {
-            handle_incoming_transfer_with_options(
-                &mut session,
-                IncomingTransferPolicy {
-                    chunk_size,
-                    max_transfer_bytes,
-                    root_dir: (*root_dir).clone(),
-                },
-            )
-            .await?;
-            mark_activity();
-        }
-        _ => {
-            session
-                .send_msg(&E2eMsg::Error {
-                    id: None,
-                    code: ErrorCode::InvalidMessage,
-                    msg: format!("unsupported stream type {:?}", incoming.stream_type),
-                })
+            StreamType::FileTransfer => {
+                handle_incoming_transfer_with_options(
+                    &mut session,
+                    IncomingTransferPolicy {
+                        chunk_size,
+                        max_transfer_bytes,
+                        root_dir: (*root_dir).clone(),
+                    },
+                )
                 .await?;
+                mark_activity();
+            }
+            _ => {
+                session
+                    .send_msg(&E2eMsg::Error {
+                        id: None,
+                        code: ErrorCode::InvalidMessage,
+                        msg: format!("unsupported stream type {:?}", incoming.stream_type),
+                    })
+                    .await?;
+            }
         }
+        Ok(())
     }
+    .await;
+
+    if let Err(ClientError::Crypto(ref crypto_err)) = post_auth_result {
+        warn!(
+            peer_id = %incoming.source_peer_id,
+            stream = ?incoming.stream_type,
+            error = %crypto_err,
+            "post-auth AEAD tampering/replay detected on authenticated stream; tripping fail-closed lock"
+        );
+        let _ = tamper_tx.send(true);
+    }
+
+    post_auth_result?;
 
     session.shutdown().await;
     mark_activity();

@@ -3897,3 +3897,48 @@ async fn daemon_exec_skips_heartbeats_and_propagates_timeout_secs() {
     node_task.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn relay_header_timeout_rejects_partial_bytes_without_blocking() {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::adapters::framing::write_relay_header;
+    use crate::adapters::hub_relay::{RELAY_HEADER_TIMEOUT, read_relay_header_with_timeout};
+
+    assert_eq!(RELAY_HEADER_TIMEOUT, Duration::from_secs(5));
+
+    // Partial headers of 1..=4 bytes from a stalled/compromised Hub must time out promptly.
+    for partial_len in 1..=4usize {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer
+            .write_all(&[0x00, 0x00, 0x00, 0x01][..partial_len])
+            .await
+            .expect("write partial relay header");
+
+        let started = std::time::Instant::now();
+        let res = read_relay_header_with_timeout(&mut reader, Duration::from_millis(60)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(res, Err(ClientError::Timeout)),
+            "expected ClientError::Timeout for {partial_len}-byte partial relay header, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "partial relay header ({partial_len}B) blocked too long: {elapsed:?}"
+        );
+        drop(writer);
+    }
+
+    // A complete 5-byte relay header arriving before the deadline succeeds normally.
+    let (mut writer, mut reader) = tokio::io::duplex(64);
+    write_relay_header(&mut writer, PeerId::new(7), StreamType::Command)
+        .await
+        .expect("write full relay header");
+    let (peer_id, stream_type) =
+        read_relay_header_with_timeout(&mut reader, Duration::from_millis(200))
+            .await
+            .expect("complete header should succeed");
+    assert_eq!(peer_id, PeerId::new(7));
+    assert_eq!(stream_type, StreamType::Command);
+}

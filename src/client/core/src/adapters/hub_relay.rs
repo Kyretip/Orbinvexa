@@ -5,6 +5,8 @@ use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncRead;
 use tokio::sync::Mutex;
 
 use crate::adapters::framing::{
@@ -14,6 +16,23 @@ use crate::adapters::tls::build_quic_client_config;
 use crate::domain::HubEndpointConfig;
 use crate::error::ClientError;
 use crate::ports::{BoxFuture, IncomingRelayStream, RelayStream, TransportPort};
+
+/// Maximum duration allowed to read the 5-byte blind relay header on an accepted stream.
+///
+/// Consistent with `HANDSHAKE_TIMEOUT`, ensuring a compromised Hub transmitting 1-4 partial
+/// bytes cannot stall the main stream accept loop indefinitely.
+pub const RELAY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reads the 5-byte blind relay prefix within `timeout`, returning [`ClientError::Timeout`]
+/// if the header does not complete before the deadline elapses.
+pub async fn read_relay_header_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<(PeerId, StreamType), ClientError> {
+    tokio::time::timeout(timeout, read_relay_header(reader))
+        .await
+        .map_err(|_| ClientError::Timeout)?
+}
 
 /// QUIC client adapter implementing [`TransportPort`] over `orbinvexa-hub`.
 pub struct HubRelayTransport {
@@ -117,11 +136,18 @@ impl TransportPort for HubRelayTransport {
         &self,
     ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>> {
         Box::pin(async move {
-            let (send, mut recv) = match self.connection.accept_bi().await {
+            let (mut send, mut recv) = match self.connection.accept_bi().await {
                 Ok(pair) => pair,
                 Err(_) => return Ok(None),
             };
-            let (source_peer_id, stream_type) = read_relay_header(&mut recv).await?;
+            let (source_peer_id, stream_type) =
+                match read_relay_header_with_timeout(&mut recv, RELAY_HEADER_TIMEOUT).await {
+                    Ok(header) => header,
+                    Err(err) => {
+                        let _ = send.reset(1u32.into());
+                        return Err(err);
+                    }
+                };
             Ok(Some(IncomingRelayStream {
                 source_peer_id,
                 stream_type,

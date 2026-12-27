@@ -1047,3 +1047,321 @@ async fn exec_caps_oversized_stdout_without_pipe_deadlock_below_e2e_frame_limit(
         MAX_E2E_FRAME_BYTES
     );
 }
+
+#[tokio::test]
+async fn preauth_invalid_handshakes_survive_while_postauth_aead_tamper_and_replay_fail_closed() {
+    use crypto::IdentityKeyPair;
+    use orbinvexa_client_core::adapters::framing::{read_handshake_frame, write_handshake_frame};
+    use orbinvexa_client_core::ports::BoxFuture;
+    use orbinvexa_client_core::{
+        ClientError, E2eStreamSession, HandshakeContext, HubEndpointConfig, IncomingRelayStream,
+        RelayStream, TlsPinMode, TransportPort,
+    };
+    use proto::{ControlMsg, NicknamePolicy, PeerId, StreamType};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{Mutex, mpsc, watch};
+
+    use crate::runtime::{NodeConfig, run_node_with_transport};
+
+    struct FailClosedMockTransport {
+        ctrl_rx: Mutex<mpsc::UnboundedReceiver<ControlMsg>>,
+        ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+        relay_rx: Mutex<mpsc::UnboundedReceiver<IncomingRelayStream>>,
+        relay_tx: mpsc::UnboundedSender<IncomingRelayStream>,
+        closed: AtomicBool,
+    }
+
+    impl FailClosedMockTransport {
+        fn new() -> Arc<Self> {
+            let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+            let _ = ctrl_tx.send(ControlMsg::ServerCapabilities {
+                protocol_version: proto::PROTOCOL_VERSION,
+                nickname_policy: NicknamePolicy::Blind,
+                idle_session_timeout_secs: None,
+                evict_idle_under_pressure: true,
+            });
+            Arc::new(Self {
+                ctrl_rx: Mutex::new(ctrl_rx),
+                ctrl_tx,
+                relay_rx: Mutex::new(relay_rx),
+                relay_tx,
+                closed: AtomicBool::new(false),
+            })
+        }
+
+        fn inject_raw_stream(
+            &self,
+            source_peer_id: PeerId,
+            stream_type: StreamType,
+            node_side: RelayStream,
+        ) {
+            let _ = self.relay_tx.send(IncomingRelayStream {
+                source_peer_id,
+                stream_type,
+                stream: node_side,
+            });
+        }
+
+        fn inject_stream(&self, source_peer_id: PeerId, stream_type: StreamType) -> RelayStream {
+            let (a_w, a_r) = tokio::io::duplex(64 * 1024);
+            let (b_w, b_r) = tokio::io::duplex(64 * 1024);
+            self.inject_raw_stream(source_peer_id, stream_type, RelayStream::new(b_w, a_r));
+            RelayStream::new(a_w, b_r)
+        }
+    }
+
+    impl TransportPort for FailClosedMockTransport {
+        fn send_control(&self, msg: ControlMsg) -> BoxFuture<'_, Result<(), ClientError>> {
+            Box::pin(async move {
+                if let ControlMsg::JoinChannel { channel_id, role, .. } = msg {
+                    let _ = self.ctrl_tx.send(ControlMsg::PeerJoined {
+                        channel_id,
+                        peer_id: 2,
+                        role,
+                        nickname: None,
+                    });
+                }
+                Ok(())
+            })
+        }
+        fn recv_control(&self) -> BoxFuture<'_, Result<Option<ControlMsg>, ClientError>> {
+            Box::pin(async move { Ok(self.ctrl_rx.lock().await.recv().await) })
+        }
+        fn open_relay_stream(
+            &self,
+            _target: PeerId,
+            _stream_type: StreamType,
+        ) -> BoxFuture<'_, Result<RelayStream, ClientError>> {
+            Box::pin(async { Err(ClientError::Transport("unused".to_string())) })
+        }
+        fn accept_relay_stream(
+            &self,
+        ) -> BoxFuture<'_, Result<Option<IncomingRelayStream>, ClientError>> {
+            Box::pin(async move { Ok(self.relay_rx.lock().await.recv().await) })
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PostAuthAttack {
+        TamperCiphertext,
+        ReplayFrame,
+    }
+
+    async fn read_len_prefixed_raw<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut R,
+    ) -> ([u8; 4], Vec<u8>) {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await.expect("read frame len");
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .expect("read frame payload");
+        (len_buf, payload)
+    }
+
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::InsecureSkipVerify,
+        None,
+    );
+
+    for attack in [PostAuthAttack::TamperCiphertext, PostAuthAttack::ReplayFrame] {
+        let legit_ctrl = IdentityKeyPair::generate();
+        let rogue_ctrl = IdentityKeyPair::generate();
+        let transport = FailClosedMockTransport::new();
+        let (_sh_tx, sh_rx) = watch::channel(false);
+
+        let node_handle = tokio::spawn(run_node_with_transport(
+            Arc::clone(&transport) as Arc<dyn TransportPort>,
+            NodeConfig {
+                endpoint: endpoint.clone(),
+                channel_id: "ch_failclosed_aead".to_string(),
+                channel_password: None,
+                chunk_size: 65_536,
+                node_name: Some("failclosed-node".to_string()),
+                expected_controller_key: Some(legit_ctrl.public_key()),
+                node_identity: None,
+                allow_unpinned_controller: false,
+                ttl: Some(Duration::from_secs(60)),
+                idle_timeout: Some(Duration::from_secs(60)),
+                max_transfer_bytes: 0,
+                root_dir: None,
+                handshake_timeout: Some(Duration::from_secs(2)),
+                exec_heartbeat_interval: None,
+            },
+            sh_rx,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. Pre-auth unauthorized Ed25519 key must be rejected per-stream without killing Node (ORBX-11).
+        let rogue_stream = transport.inject_stream(PeerId::new(9), StreamType::Command);
+        let rogue_ctx = HandshakeContext {
+            channel_id: "ch_failclosed_aead".to_string(),
+            hub_pin_bytes: [0u8; 32],
+            self_peer_id: PeerId::new(9),
+            e2e_psk: None,
+        };
+        let rogue_res = E2eStreamSession::connect_initiator_authenticated(
+            PeerId::new(2),
+            StreamType::Command,
+            rogue_stream,
+            &rogue_ctx,
+            &rogue_ctrl,
+            None,
+        )
+        .await;
+        assert!(rogue_res.is_err(), "rogue controller handshake must fail");
+
+        // 2. Pre-auth invalid Ed25519 signature (triggers ClientError::Crypto pre-auth) must also NOT kill Node.
+        let mut bad_sig_stream = transport.inject_stream(PeerId::new(10), StreamType::Command);
+        write_handshake_frame(
+            &mut bad_sig_stream.send,
+            &E2eMsg::HandshakeInitV2 {
+                ephemeral_public_key: [0x22; 32],
+                controller_public_key: *legit_ctrl.public_key().as_bytes(),
+                signature: [0xBB; 64],
+            },
+        )
+        .await
+        .expect("send forged signature handshake");
+        let err_frame = read_handshake_frame(&mut bad_sig_stream.recv)
+            .await
+            .expect("read auth error frame");
+        assert!(
+            matches!(
+                err_frame,
+                Some(E2eMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    ..
+                })
+            ),
+            "expected AuthFailed for invalid pre-auth signature, got {err_frame:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !node_handle.is_finished(),
+            "Node must remain alive after pre-auth invalid handshakes"
+        );
+        assert!(
+            !transport.closed.load(Ordering::SeqCst),
+            "Hub connection must remain open after pre-auth rejections"
+        );
+
+        // 3. Establish a legitimate authenticated stream through a compromised-Hub MITM tap.
+        let (ctrl_to_mitm_w, mut ctrl_to_mitm_r) = tokio::io::duplex(64 * 1024);
+        let (mut mitm_to_node_w, mitm_to_node_r) = tokio::io::duplex(64 * 1024);
+        let (node_to_ctrl_w, node_to_ctrl_r) = tokio::io::duplex(64 * 1024);
+
+        transport.inject_raw_stream(
+            PeerId::new(1),
+            StreamType::Command,
+            RelayStream::new(node_to_ctrl_w, mitm_to_node_r),
+        );
+        let ctrl_stream = RelayStream::new(ctrl_to_mitm_w, node_to_ctrl_r);
+
+        let (release_attack_tx, release_attack_rx) = tokio::sync::oneshot::channel::<()>();
+        let mitm_task = tokio::spawn(async move {
+            // Forward Frame 1 (HandshakeInitV2) untouched.
+            let (hs_len, hs_payload) = read_len_prefixed_raw(&mut ctrl_to_mitm_r).await;
+            mitm_to_node_w.write_all(&hs_len).await.expect("fwd hs len");
+            mitm_to_node_w
+                .write_all(&hs_payload)
+                .await
+                .expect("fwd hs payload");
+            mitm_to_node_w.flush().await.expect("flush hs");
+
+            // Forward Frame 2 (first valid post-auth AEAD frame) untouched and capture it.
+            let (msg_len, msg_payload) = read_len_prefixed_raw(&mut ctrl_to_mitm_r).await;
+            mitm_to_node_w.write_all(&msg_len).await.expect("fwd msg len");
+            mitm_to_node_w
+                .write_all(&msg_payload)
+                .await
+                .expect("fwd msg payload");
+            mitm_to_node_w.flush().await.expect("flush msg");
+
+            // Wait until the controller confirms the authenticated session is active.
+            let _ = release_attack_rx.await;
+
+            // Inject tampered ciphertext or exact replay of the captured AEAD frame.
+            let mut injected = msg_payload;
+            if matches!(attack, PostAuthAttack::TamperCiphertext) {
+                let last = injected.last_mut().expect("non-empty AEAD frame");
+                *last ^= 0xFF;
+            }
+            mitm_to_node_w.write_all(&msg_len).await.expect("inj len");
+            mitm_to_node_w
+                .write_all(&injected)
+                .await
+                .expect("inj payload");
+            mitm_to_node_w.flush().await.expect("flush inj");
+        });
+
+        let legit_ctx = HandshakeContext {
+            channel_id: "ch_failclosed_aead".to_string(),
+            hub_pin_bytes: [0u8; 32],
+            self_peer_id: PeerId::new(1),
+            e2e_psk: None,
+        };
+        let mut ctrl_session = E2eStreamSession::connect_initiator_authenticated(
+            PeerId::new(2),
+            StreamType::Command,
+            ctrl_stream,
+            &legit_ctx,
+            &legit_ctrl,
+            None,
+        )
+        .await
+        .expect("legitimate controller handshake must succeed after pre-auth rejections");
+
+        ctrl_session
+            .send_msg(&E2eMsg::PeerProfile {
+                nickname: "controller".to_string(),
+            })
+            .await
+            .expect("send valid post-auth message");
+        let reply = ctrl_session
+            .recv_msg()
+            .await
+            .expect("recv valid reply")
+            .expect("reply present");
+        assert!(
+            matches!(reply, E2eMsg::PeerProfile { ref nickname } if nickname == "failclosed-node"),
+            "expected valid post-auth PeerProfile reply, got {reply:?}"
+        );
+
+        // Trigger the post-auth compromised-Hub attack and verify immediate fail-closed shutdown.
+        let _ = release_attack_tx.send(());
+        let node_result = tokio::time::timeout(Duration::from_secs(2), node_handle)
+            .await
+            .expect("Node must fail closed promptly on post-auth AEAD tampering/replay")
+            .expect("Node task join");
+
+        match node_result {
+            Err(ClientError::PolicyViolation(msg)) => {
+                assert_eq!(
+                    msg,
+                    "active Hub E2E tampering/replay detected on authenticated stream; failing closed"
+                );
+            }
+            other => panic!("expected ClientError::PolicyViolation on post-auth attack, got {other:?}"),
+        }
+        assert!(
+            transport.closed.load(Ordering::SeqCst),
+            "Node must close Hub connection when failing closed"
+        );
+        mitm_task.await.expect("mitm task ok");
+    }
+}
