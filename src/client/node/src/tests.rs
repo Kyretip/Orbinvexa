@@ -40,6 +40,56 @@ async fn exec_preserves_turkish_utf8_characters() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn exec_cmd_preserves_quotes_metacharacters_exit_code_and_utf8() {
+    // 1. Quotes, `&`, `|`, `!`, and Turkish UTF-8 characters pass cleanly without double-parsing.
+    let resp = execute_command(
+        2,
+        ShellType::Cmd,
+        r#"echo "hello & ğüşı!" && echo "öç | ŞİĞ" && exit /b 7"#.to_string(),
+    )
+    .await;
+    match resp {
+        E2eMsg::ExecResponse {
+            id,
+            stdout,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(id, 2);
+            assert_eq!(exit_code, 7);
+            assert!(
+                stdout.contains(r#""hello & ğüşı!""#),
+                "expected quoted UTF-8 line 1, got: {stdout:?}"
+            );
+            assert!(
+                stdout.contains(r#""öç | ŞİĞ""#),
+                "expected quoted UTF-8 line 2, got: {stdout:?}"
+            );
+        }
+        other => panic!("expected ExecResponse, got {other:?}"),
+    }
+
+    // 2. Empty command exits cleanly without error.
+    let empty_resp = execute_command(3, ShellType::Cmd, String::new()).await;
+    match empty_resp {
+        E2eMsg::ExecResponse {
+            id,
+            stdout,
+            stderr,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(id, 3);
+            assert_eq!(exit_code, 0);
+            assert!(stdout.is_empty(), "expected empty stdout, got: {stdout:?}");
+            assert!(stderr.is_empty(), "expected empty stderr, got: {stderr:?}");
+        }
+        other => panic!("expected ExecResponse, got {other:?}"),
+    }
+}
+
 #[test]
 fn fs_utf8_roundtrip_and_windows_file_lock_detection() {
     let tmp_dir = std::env::temp_dir().join(format!("orbinvexa_node_test_{}", std::process::id()));

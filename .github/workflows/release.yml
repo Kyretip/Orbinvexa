@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            is_windows: false
+          - os: windows-latest
+            target_label: windows-x86_64
+            is_windows: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src"
+
+      - name: Build release workspace binaries
+        run: cargo build --release --locked --manifest-path src/Cargo.toml --workspace
+
+      - name: Package Linux portable bundles (.tar.gz)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist staging
+          for BIN in orbinvexa-hub orbinvexa-node orbinvexa; do
+            SRC="src/target/release/${BIN}"
+            test -f "${SRC}"
+            BUNDLE="${BIN}-${TAG}-linux-x86_64"
+            mkdir -p "staging/${BUNDLE}"
+            cp "${SRC}" "staging/${BUNDLE}/${BIN}"
+            chmod 0755 "staging/${BUNDLE}/${BIN}"
+            cp LICENSE NOTICE orbin.example.yaml "staging/${BUNDLE}/"
+            tar -C staging -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          done
+          ls -lh dist/
+
+      - name: Package Windows standalone executables (.exe) and portable bundles (.zip)
+        if: ${{ matrix.is_windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          foreach ($bin in @('orbinvexa-hub', 'orbinvexa-node', 'orbinvexa')) {
+            $exeSrc = "src/target/release/$bin.exe"
+            if (-not (Test-Path -LiteralPath $exeSrc -PathType Leaf)) {
+              throw "Missing compiled binary: $exeSrc"
+            }
+            # Direct standalone executable (zero extraction required)
+            Copy-Item -LiteralPath $exeSrc -Destination "dist/$bin-$tag-windows-x86_64.exe" -Force
+
+            # Portable archive containing binary + license + notice + example config
+            $bundleName = "$bin-$tag-windows-x86_64"
+            $bundleDir = Join-Path 'staging' $bundleName
+            New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+            Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $bundleDir "$bin.exe") -Force
+            Copy-Item -LiteralPath 'LICENSE', 'NOTICE', 'orbin.example.yaml' -Destination $bundleDir -Force
+            Compress-Archive -Path $bundleDir -DestinationPath "dist/$bundleName.zip" -CompressionLevel Optimal -Force
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload binary release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ matrix.target_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-docker:
+    name: Build & Publish GHCR Hub Image + Offline Archive
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, verify, push GHCR image and export offline .tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER_LOWER}/orbinvexa-hub"
+
+          DOCKER_TAGS=("${IMAGE}:${TAG}")
+          if [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            DOCKER_TAGS+=("${IMAGE}:v${BASH_REMATCH[1]}" "${IMAGE}:latest")
+          fi
+
+          TAG_ARGS=()
+          for T in "${DOCKER_TAGS[@]}"; do
+            TAG_ARGS+=(--tag "${T}")
+          done
+
+          docker build \
+            --file Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            "${TAG_ARGS[@]}" \
+            .
+
+          docker run --rm --entrypoint /usr/local/bin/orbinvexa-hub "${IMAGE}:${TAG}" --help > /dev/null
+
+          for T in "${DOCKER_TAGS[@]}"; do
+            docker push "${T}"
+          done
+
+          mkdir -p dist
+          ARCHIVE="dist/orbinvexa-hub-docker-${TAG}-linux-amd64.tar.gz"
+          docker save "${IMAGE}:${TAG}" | gzip -9 > "${ARCHIVE}"
+          ls -lh "${ARCHIVE}"
+
+      - name: Upload offline Docker archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-docker
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    needs:
+      - build-binaries
+      - build-docker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify artifact inventory and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          COUNT="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "${COUNT}" -ne 10 ]; then
+            echo "Expected 10 release artifacts before checksums, found ${COUNT}:"
+            ls -la
+            exit 1
+          fi
+          LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Compose release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          REPO="${GITHUB_REPOSITORY}"
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          sed \
+            -e "s|__TAG__|${TAG}|g" \
+            -e "s|__REPO__|${REPO}|g" \
+            -e "s|__OWNER__|${OWNER_LOWER}|g" \
+            > release-notes.md <<'EOF'
+          ## Orbinvexa __TAG__
+
+          Zero-trust, end-to-end encrypted remote command execution and resumable file transfer over a QUIC blind relay.
+
+          ### 1. Direct Standalone Windows Executables (`.exe`)
+
+          Ready to run directly without archive extraction. Distributed under the [Apache-2.0 LICENSE](https://github.com/__REPO__/blob/__TAG__/LICENSE) and [NOTICE](https://github.com/__REPO__/blob/__TAG__/NOTICE).
+
+          | Component | Standalone Executable |
+          | :--- | :--- |
+          | **Blind Relay Hub** | `orbinvexa-hub-__TAG__-windows-x86_64.exe` |
+          | **Target Execution Agent** | `orbinvexa-node-__TAG__-windows-x86_64.exe` |
+          | **Operator CLI & Daemon** | `orbinvexa-__TAG__-windows-x86_64.exe` |
+
+          ### 2. Portable Bundles (`.zip` / `.tar.gz`)
+
+          Each archive includes the compiled binary alongside `LICENSE`, `NOTICE`, and `orbin.example.yaml`.
+
+          | Component | Windows (`x86_64`) | Linux (`x86_64`) |
+          | :--- | :--- | :--- |
+          | **Blind Relay Hub** | `orbinvexa-hub-__TAG__-windows-x86_64.zip` | `orbinvexa-hub-__TAG__-linux-x86_64.tar.gz` |
+          | **Target Execution Agent** | `orbinvexa-node-__TAG__-windows-x86_64.zip` | `orbinvexa-node-__TAG__-linux-x86_64.tar.gz` |
+          | **Operator CLI & Daemon** | `orbinvexa-__TAG__-windows-x86_64.zip` | `orbinvexa-__TAG__-linux-x86_64.tar.gz` |
+
+          ### 3. Docker Hub Image (GHCR & Offline Archive)
+
+          ```bash
+          # Pull from GitHub Container Registry
+          docker pull ghcr.io/__OWNER__/orbinvexa-hub:__TAG__
+
+          # Or load the offline archive included in this release
+          docker load -i orbinvexa-hub-docker-__TAG__-linux-amd64.tar.gz
+          ```
+
+          ### 4. Integrity Verification (`SHA256SUMS.txt`)
+
+          **Linux / macOS:**
+          ```bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          ```
+
+          **Windows (PowerShell):**
+          ```powershell
+          Get-FileHash .\orbinvexa-__TAG__-windows-x86_64.exe -Algorithm SHA256
+          ```
+
+          ---
+
+          ### License & Operational Responsibility
+
+          Licensed under **Apache-2.0** ([LICENSE](https://github.com/__REPO__/blob/__TAG__/LICENSE), [NOTICE](https://github.com/__REPO__/blob/__TAG__/NOTICE)). Provided strictly **"AS IS"** without warranty; see [SECURITY.md](https://github.com/__REPO__/blob/__TAG__/SECURITY.md) for security boundaries, threat model, and reporting policy.
+          EOF
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Orbinvexa ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: false
