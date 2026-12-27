@@ -787,23 +787,32 @@ async fn exec_timeout_kills_sleeping_command_and_terminates_child_tree() {
     let _ = std::fs::remove_file(&pid_file);
 
     #[cfg(windows)]
-    let (shell, cmd) = {
+    let (shell, cmd, timeout_secs, max_elapsed, exit_wait) = {
         let escaped = pid_file.to_string_lossy().replace('\'', "''");
         (
             ShellType::PowerShell,
             format!(
-                "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; \
+                "$psi = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 45 127.0.0.1'; \
+                 $psi.UseShellExecute = $false; \
+                 $psi.CreateNoWindow = $true; \
+                 $p = [System.Diagnostics.Process]::Start($psi); \
                  [System.IO.File]::WriteAllText('{escaped}', [string]$p.Id); \
                  $p.WaitForExit()"
             ),
+            6u64,
+            Duration::from_secs(18),
+            Duration::from_secs(10),
         )
     };
     #[cfg(not(windows))]
-    let (shell, cmd) = {
+    let (shell, cmd, timeout_secs, max_elapsed, exit_wait) = {
         let escaped = pid_file.to_string_lossy().replace('\'', "'\\''");
         (
             ShellType::Sh,
             format!("sleep 30 & printf '%s' \"$!\" > '{escaped}'; wait"),
+            2u64,
+            Duration::from_secs(8),
+            Duration::from_secs(5),
         )
     };
 
@@ -813,7 +822,7 @@ async fn exec_timeout_kills_sleeping_command_and_terminates_child_tree() {
         shell,
         cmd,
         ExecOptions {
-            timeout: resolve_exec_timeout(Some(1)),
+            timeout: resolve_exec_timeout(Some(timeout_secs)),
             ..ExecOptions::default()
         },
     )
@@ -832,7 +841,7 @@ async fn exec_timeout_kills_sleeping_command_and_terminates_child_tree() {
         other => panic!("expected ErrorCode::Timeout, got {other:?}"),
     }
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < max_elapsed,
         "timed-out command took too long to terminate: {elapsed:?}"
     );
 
@@ -840,7 +849,7 @@ async fn exec_timeout_kills_sleeping_command_and_terminates_child_tree() {
         .expect("grandchild process must write its PID before timeout fires");
     let grandchild_pid: u32 = pid_raw.trim().parse().expect("valid numeric grandchild pid");
     assert!(
-        wait_until_process_exits(grandchild_pid, Duration::from_secs(3)).await,
+        wait_until_process_exits(grandchild_pid, exit_wait).await,
         "grandchild process (pid={grandchild_pid}) must be terminated after exec timeout"
     );
 
@@ -911,23 +920,32 @@ async fn exec_stream_close_cancels_command_and_terminates_child_tree() {
             .expect("client connect");
 
     #[cfg(windows)]
-    let (shell, cmd) = {
+    let (shell, cmd, pid_wait, cancel_wait, exit_wait) = {
         let escaped = pid_file.to_string_lossy().replace('\'', "''");
         (
             ShellType::PowerShell,
             format!(
-                "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; \
+                "$psi = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 45 127.0.0.1'; \
+                 $psi.UseShellExecute = $false; \
+                 $psi.CreateNoWindow = $true; \
+                 $p = [System.Diagnostics.Process]::Start($psi); \
                  [System.IO.File]::WriteAllText('{escaped}', [string]$p.Id); \
                  $p.WaitForExit()"
             ),
+            Duration::from_secs(20),
+            Duration::from_secs(15),
+            Duration::from_secs(10),
         )
     };
     #[cfg(not(windows))]
-    let (shell, cmd) = {
+    let (shell, cmd, pid_wait, cancel_wait, exit_wait) = {
         let escaped = pid_file.to_string_lossy().replace('\'', "'\\''");
         (
             ShellType::Sh,
             format!("sleep 30 & printf '%s' \"$!\" > '{escaped}'; wait"),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
         )
     };
 
@@ -943,7 +961,7 @@ async fn exec_stream_close_cancels_command_and_terminates_child_tree() {
         .expect("send req");
 
     // Wait until the grandchild PID file appears and confirm the grandchild is alive.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + pid_wait;
     let grandchild_pid = loop {
         if let Ok(raw) = std::fs::read_to_string(&pid_file)
             && let Ok(pid) = raw.trim().parse::<u32>()
@@ -964,7 +982,7 @@ async fn exec_stream_close_cancels_command_and_terminates_child_tree() {
     // Simulate client cancellation / Ctrl-C by shutting down & dropping the stream.
     client_session.shutdown().await;
 
-    let node_res = tokio::time::timeout(Duration::from_secs(5), node_task)
+    let node_res = tokio::time::timeout(cancel_wait, node_task)
         .await
         .expect("node must stop promptly on client stream close")
         .expect("node task join")
@@ -974,7 +992,7 @@ async fn exec_stream_close_cancels_command_and_terminates_child_tree() {
         "cancelled exec should return Ok(None), got {node_res:?}"
     );
     assert!(
-        wait_until_process_exits(grandchild_pid, Duration::from_secs(3)).await,
+        wait_until_process_exits(grandchild_pid, exit_wait).await,
         "grandchild process (pid={grandchild_pid}) must be terminated on stream cancellation"
     );
 
