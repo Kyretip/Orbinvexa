@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64",
@@ -751,7 +751,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orbinvexa"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "crypto",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "orbinvexa-client-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bincode",
  "crypto",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "orbinvexa-node"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "crypto",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "bincode",
