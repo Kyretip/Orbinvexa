@@ -5,9 +5,9 @@
 
 use crypto::{IdentityKeyPair, IdentityPublicKey};
 use orbinvexa_client_core::{
-    ClientError, DEFAULT_MAX_TRANSFER_BYTES, E2eStreamSession, HandshakeContext, HubEndpointConfig,
-    IncomingRelayStream, IncomingTransferPolicy, OrbinvexaClient, TransportPort,
-    handle_incoming_transfer_with_options, resolve_hub_pin_bytes,
+    ClientError, DEFAULT_MAX_TRANSFER_BYTES, E2eStreamSession, EXEC_HEARTBEAT_INTERVAL,
+    HandshakeContext, HubEndpointConfig, IncomingRelayStream, IncomingTransferPolicy,
+    OrbinvexaClient, TransportPort, handle_incoming_transfer_with_options, resolve_hub_pin_bytes,
 };
 use proto::{ControlMsg, E2eMsg, ErrorCode, PeerRole, StreamType};
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::exec::execute_command;
+use crate::exec::{ExecOptions, execute_command_streaming, resolve_exec_timeout};
 use crate::fs_ops::{handle_fs_list_in_root, handle_fs_read_in_root, handle_fs_write_in_root};
 
 /// Maximum duration allowed for an incoming E2E stream to complete its initial handshake (`ORBX-11`).
@@ -61,6 +61,8 @@ pub struct NodeConfig {
     pub root_dir: Option<PathBuf>,
     /// Optional override for incoming stream handshake timeout (defaults to `HANDSHAKE_TIMEOUT` = 5s, `ORBX-11`).
     pub handshake_timeout: Option<Duration>,
+    /// Optional override for E2E `exec` keep-alive heartbeat interval (defaults to `EXEC_HEARTBEAT_INTERVAL` = 20s).
+    pub exec_heartbeat_interval: Option<Duration>,
 }
 
 /// Connects to `orbinvexa-hub`, joins `channel_id` as `PeerRole::Node`, and serves
@@ -178,6 +180,9 @@ async fn run_node_with_client(
     };
     let root_dir = Arc::new(canonical_root_dir);
     let handshake_timeout = config.handshake_timeout.unwrap_or(HANDSHAKE_TIMEOUT);
+    let exec_heartbeat_interval = config
+        .exec_heartbeat_interval
+        .unwrap_or(EXEC_HEARTBEAT_INTERVAL);
 
     let ttl_display = match config.ttl {
         Some(d) => format!("{}s", d.as_secs()),
@@ -322,6 +327,7 @@ async fn run_node_with_client(
                                 &id_ref,
                                 expected_controller_key,
                                 handshake_timeout,
+                                exec_heartbeat_interval,
                                 started_at,
                                 activity_ref,
                             )
@@ -360,6 +366,7 @@ async fn handle_incoming_stream(
     node_identity: &IdentityKeyPair,
     expected_controller_key: Option<IdentityPublicKey>,
     handshake_timeout: Duration,
+    exec_heartbeat_interval: Duration,
     started_at: Instant,
     last_activity_ms: Arc<AtomicU64>,
 ) -> Result<(), ClientError> {
@@ -418,10 +425,50 @@ async fn handle_incoming_stream(
         StreamType::Command => {
             while let Some(msg) = session.recv_msg().await? {
                 mark_activity();
-                let response =
-                    dispatch_command_msg(msg, node_name.as_deref(), Arc::clone(&root_dir)).await;
-                session.send_msg(&response).await?;
-                mark_activity();
+                match msg {
+                    E2eMsg::ExecHeartbeat { .. } => {
+                        // In-flight keep-alive heartbeat arriving after a prior ExecResponse; ignore.
+                        continue;
+                    }
+                    E2eMsg::ExecRequest {
+                        id,
+                        shell,
+                        command,
+                        timeout_secs,
+                    } => {
+                        let options = ExecOptions {
+                            timeout: resolve_exec_timeout(timeout_secs),
+                            ..ExecOptions::default()
+                        };
+                        match execute_command_streaming(
+                            &mut session,
+                            id,
+                            shell,
+                            command,
+                            options,
+                            exec_heartbeat_interval,
+                            &mark_activity,
+                        )
+                        .await?
+                        {
+                            Some(response) => {
+                                session.send_msg(&response).await?;
+                                mark_activity();
+                            }
+                            None => {
+                                // Peer closed/cancelled the stream during exec; child tree cleaned up.
+                                break;
+                            }
+                        }
+                    }
+                    other => {
+                        let response =
+                            dispatch_command_msg(other, node_name.as_deref(), Arc::clone(&root_dir))
+                                .await;
+                        session.send_msg(&response).await?;
+                        mark_activity();
+                    }
+                }
             }
         }
         StreamType::FileTransfer => {
@@ -461,7 +508,6 @@ async fn dispatch_command_msg(
         E2eMsg::PeerProfile { .. } => E2eMsg::PeerProfile {
             nickname: node_name.unwrap_or_default().to_string(),
         },
-        E2eMsg::ExecRequest { id, shell, command } => execute_command(id, shell, command).await,
         E2eMsg::FsListRequest { id, path } => {
             tokio::task::spawn_blocking(move || handle_fs_list_in_root(id, &path, root_dir.as_deref()))
                 .await

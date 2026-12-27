@@ -19,7 +19,7 @@ use crate::domain::{
 use crate::error::ClientError;
 use crate::identity_store::resolve_hub_pin_bytes;
 use crate::ports::TransportPort;
-use crate::session::{E2eStreamSession, HandshakeContext};
+use crate::session::{E2eStreamSession, EXEC_HEARTBEAT_INTERVAL, HandshakeContext};
 use crate::transfer::{
     TransferOptions, pull_file_over_session_with_options, push_file_over_session_with_options,
 };
@@ -75,6 +75,7 @@ pub struct OrbinvexaClient {
     verified_nicknames: HashMap<String, IdentityPublicKey>,
     peer_sas: HashMap<PeerId, String>,
     command_sessions: HashMap<PeerId, E2eStreamSession>,
+    exec_heartbeat_interval: Duration,
     next_req_id: AtomicU64,
 }
 
@@ -129,6 +130,7 @@ impl OrbinvexaClient {
             verified_nicknames: HashMap::new(),
             peer_sas: HashMap::new(),
             command_sessions: HashMap::new(),
+            exec_heartbeat_interval: EXEC_HEARTBEAT_INTERVAL,
             next_req_id: AtomicU64::new(1),
         }
     }
@@ -822,20 +824,52 @@ impl OrbinvexaClient {
         self.chunk_size = chunk_size.max(1024);
     }
 
-    /// Executes a command on `target` over a Double-Ratchet encrypted `StreamType::Command` session.
+    /// Overrides the E2E `exec` keep-alive heartbeat interval (defaults to `EXEC_HEARTBEAT_INTERVAL` = 20s).
+    pub fn set_exec_heartbeat_interval(&mut self, interval: Duration) {
+        self.exec_heartbeat_interval = if interval.is_zero() {
+            EXEC_HEARTBEAT_INTERVAL
+        } else {
+            interval
+        };
+    }
+
+    /// Executes a command on `target` over a Double-Ratchet encrypted `StreamType::Command` session
+    /// using the default remote execution timeout (`300s`).
     pub async fn exec(
         &mut self,
         target: PeerId,
         shell: ShellType,
         command: String,
     ) -> Result<ExecResult, ClientError> {
+        self.exec_with_timeout(target, shell, command, None).await
+    }
+
+    /// Executes a command on `target` over a Double-Ratchet encrypted `StreamType::Command` session
+    /// with an explicit timeout (`None` = default 300s, `Some(0)` = unlimited), keeping both relay
+    /// directions alive via encrypted `ExecHeartbeat` frames.
+    pub async fn exec_with_timeout(
+        &mut self,
+        target: PeerId,
+        shell: ShellType,
+        command: String,
+        timeout_secs: Option<u64>,
+    ) -> Result<ExecResult, ClientError> {
         let id = self.next_id();
+        let hb_interval = self.exec_heartbeat_interval;
         let session = self.ensure_command_session(target).await?;
         session
-            .send_msg(&E2eMsg::ExecRequest { id, shell, command })
+            .send_msg(&E2eMsg::ExecRequest {
+                id,
+                shell,
+                command,
+                timeout_secs,
+            })
             .await?;
 
-        match session.recv_msg().await? {
+        match session
+            .recv_exec_response_with_heartbeat(id, hb_interval)
+            .await?
+        {
             Some(E2eMsg::ExecResponse {
                 id,
                 stdout,

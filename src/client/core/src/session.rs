@@ -3,21 +3,26 @@
 //! (`ORBX-02`), and 64-bit BLAKE3 Connection SAS (`XXXX-XXXX-XXXX-XXXX`, `ORBX-07`).
 
 use crypto::{
-    CryptoError, DhKeyPair, HANDSHAKE_ACK_V2_DOMAIN, HANDSHAKE_INIT_V2_DOMAIN, IdentityKeyPair,
-    IdentityPublicKey, PublicKeyBytes, RatchetSession, build_handshake_ack_v2_transcript,
-    build_handshake_init_v2_transcript, derive_connection_sas,
+    CryptoError, DhKeyPair, EncryptedMessage, HANDSHAKE_ACK_V2_DOMAIN, HANDSHAKE_INIT_V2_DOMAIN,
+    IdentityKeyPair, IdentityPublicKey, PublicKeyBytes, RatchetSession,
+    build_handshake_ack_v2_transcript, build_handshake_init_v2_transcript, derive_connection_sas,
 };
 use proto::{BincodeCodec, E2eMsg, ErrorCode, MessageCodec, PeerId, StreamType};
 use std::fmt;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
 use crate::adapters::framing::{
-    MAX_E2E_FRAME_BYTES, read_encrypted_frame, read_handshake_frame, write_encrypted_frame,
+    IncrementalFrameReader, MAX_E2E_FRAME_BYTES, read_handshake_frame, write_encrypted_frame,
     write_handshake_frame,
 };
 use crate::error::ClientError;
 use crate::ports::RelayStream;
+
+/// Default E2E `exec` keep-alive heartbeat interval (20s — strictly below Hub's 60s
+/// blind-relay `STREAM_INACTIVITY_TIMEOUT` so both stream halves remain active).
+pub const EXEC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Channel, canonical Hub TLS pin, local PeerId, and optional `e2e_psk` context cryptographically
 /// bound into `HandshakeInitV2` / `HandshakeAckV2` (`ORBX-01`, `ORBX-02`, `ORBX-07`).
@@ -50,6 +55,7 @@ pub struct E2eStreamSession {
     peer_id: PeerId,
     stream_type: StreamType,
     stream: RelayStream,
+    recv_reader: IncrementalFrameReader,
     ratchet: RatchetSession,
     codec: BincodeCodec,
     remote_identity: Option<IdentityPublicKey>,
@@ -171,6 +177,7 @@ impl E2eStreamSession {
             peer_id,
             stream_type,
             stream,
+            recv_reader: IncrementalFrameReader::new(),
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
             remote_identity: Some(node_pk),
@@ -339,6 +346,7 @@ impl E2eStreamSession {
             peer_id,
             stream_type,
             stream,
+            recv_reader: IncrementalFrameReader::new(),
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
             remote_identity: Some(presented_ctrl_pk),
@@ -387,6 +395,7 @@ impl E2eStreamSession {
             peer_id,
             stream_type,
             stream,
+            recv_reader: IncrementalFrameReader::new(),
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
             remote_identity: None,
@@ -437,6 +446,7 @@ impl E2eStreamSession {
             peer_id,
             stream_type,
             stream,
+            recv_reader: IncrementalFrameReader::new(),
             ratchet,
             codec: BincodeCodec::with_limit(MAX_E2E_FRAME_BYTES as u64),
             remote_identity: None,
@@ -479,15 +489,64 @@ impl E2eStreamSession {
 
     /// Receives and decrypts the next [`E2eMsg`] from the Double Ratchet.
     ///
-    /// Returns `Ok(None)` cleanly on stream EOF.
+    /// Returns `Ok(None)` cleanly on stream EOF. This method is cancellation-safe
+    /// inside `tokio::select!` loops because partial frame reads are retained in `recv_reader`.
     pub async fn recv_msg(&mut self) -> Result<Option<E2eMsg>, ClientError> {
-        let Some(encrypted) = read_encrypted_frame(&mut self.stream.recv).await? else {
+        let Some(wire) = self
+            .recv_reader
+            .read_frame(&mut self.stream.recv, MAX_E2E_FRAME_BYTES)
+            .await?
+        else {
             return Ok(None);
         };
+        let encrypted = EncryptedMessage::from_bytes(&wire)?;
         let ad = [self.stream_type.as_u8()];
         let plaintext = self.ratchet.decrypt(&encrypted, &ad)?;
-        let msg: E2eMsg = self.codec.decode(&plaintext)?;
+        let msg = self.codec.decode_e2e_compat(&plaintext)?;
         Ok(Some(msg))
+    }
+
+    /// Waits for the final response to an `ExecRequest` while:
+    /// - Silently consuming incoming encrypted [`E2eMsg::ExecHeartbeat`] frames from the Node, and
+    /// - Periodically transmitting encrypted [`E2eMsg::ExecHeartbeat`] frames every `heartbeat_interval`
+    ///   so the Client→Node direction of Hub's blind relay also stays active beyond 60s.
+    pub async fn recv_exec_response_with_heartbeat(
+        &mut self,
+        request_id: u64,
+        heartbeat_interval: Duration,
+    ) -> Result<Option<E2eMsg>, ClientError> {
+        let interval = if heartbeat_interval.is_zero() {
+            EXEC_HEARTBEAT_INTERVAL
+        } else {
+            heartbeat_interval
+        };
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate t=0 tick
+
+        loop {
+            enum Step {
+                Msg(Result<Option<E2eMsg>, ClientError>),
+                Tick,
+            }
+
+            let step = tokio::select! {
+                biased;
+                res = self.recv_msg() => Step::Msg(res),
+                _ = ticker.tick() => Step::Tick,
+            };
+
+            match step {
+                Step::Tick => {
+                    self.send_msg(&E2eMsg::ExecHeartbeat { id: request_id })
+                        .await?;
+                }
+                Step::Msg(res) => match res? {
+                    Some(E2eMsg::ExecHeartbeat { .. }) => continue,
+                    other => return Ok(other),
+                },
+            }
+        }
     }
 
     /// Gracefully shuts down the write half of the underlying stream.

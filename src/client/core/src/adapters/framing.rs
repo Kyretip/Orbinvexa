@@ -100,6 +100,104 @@ pub async fn read_encrypted_frame<R: AsyncRead + Unpin>(
     Ok(Some(EncryptedMessage::from_bytes(&wire)?))
 }
 
+/// Cancellation-safe incremental reader for length-prefixed (`u32 BE`) relay frames.
+///
+/// Safe to drop and re-poll inside `tokio::select!` loops (e.g. while concurrently ticking
+/// E2E `ExecHeartbeat` intervals) without losing partial header or payload bytes.
+#[derive(Default)]
+pub struct IncrementalFrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl IncrementalFrameReader {
+    /// Creates an empty incremental frame reader.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            len_buf: [0u8; 4],
+            len_read: 0,
+            payload: Vec::new(),
+            payload_read: 0,
+        }
+    }
+
+    /// Reads the next complete frame up to `max_bytes`.
+    ///
+    /// Returns `Ok(None)` on clean stream EOF between frames. If cancelled mid-read,
+    /// already-received bytes remain buffered inside `self` for the next call.
+    pub async fn read_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        while self.len_read < 4 {
+            match reader.read(&mut self.len_buf[self.len_read..]).await {
+                Ok(0) => {
+                    if self.len_read == 0 {
+                        return Ok(None);
+                    }
+                    self.reset();
+                    return Err(classify_stream_io_error(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated E2E frame length header",
+                    )));
+                }
+                Ok(n) => {
+                    self.len_read += n;
+                    if self.len_read == 4 {
+                        let len = u32::from_be_bytes(self.len_buf) as usize;
+                        if len == 0 || len > max_bytes {
+                            self.reset();
+                            return Err(ClientError::Proto(proto::ProtoError::PayloadTooLarge {
+                                actual: len,
+                                limit: max_bytes,
+                            }));
+                        }
+                        self.payload = vec![0u8; len];
+                        self.payload_read = 0;
+                    }
+                }
+                Err(err) => {
+                    self.reset();
+                    return Err(classify_stream_io_error(err));
+                }
+            }
+        }
+
+        while self.payload_read < self.payload.len() {
+            match reader.read(&mut self.payload[self.payload_read..]).await {
+                Ok(0) => {
+                    self.reset();
+                    return Err(classify_stream_io_error(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated E2E frame payload",
+                    )));
+                }
+                Ok(n) => {
+                    self.payload_read += n;
+                }
+                Err(err) => {
+                    self.reset();
+                    return Err(classify_stream_io_error(err));
+                }
+            }
+        }
+
+        self.len_read = 0;
+        self.payload_read = 0;
+        Ok(Some(std::mem::take(&mut self.payload)))
+    }
+
+    fn reset(&mut self) {
+        self.len_read = 0;
+        self.payload_read = 0;
+        self.payload.clear();
+    }
+}
+
 async fn write_relay_len_prefixed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],

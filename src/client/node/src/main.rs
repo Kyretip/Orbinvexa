@@ -202,6 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_transfer_bytes: resolved.max_transfer_bytes,
         root_dir: resolved.node_root_dir,
         handshake_timeout: None,
+        exec_heartbeat_interval: None,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

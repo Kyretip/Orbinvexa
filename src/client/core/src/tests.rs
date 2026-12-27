@@ -1063,6 +1063,7 @@ async fn daemon_full_lifecycle_create_channel_orbx_node_join_status_ops_and_down
             shell: ShellType::PowerShell,
             command: "whoami".to_string(),
             expected_node_key: None,
+            timeout_secs: None,
         },
     )
     .await
@@ -1315,6 +1316,7 @@ async fn daemon_parallel_15x_agent_burst_and_ipc_token_security() {
                     shell: ShellType::Bash,
                     command: cmd_text.clone(),
                     expected_node_key: None,
+                    timeout_secs: None,
                 },
             )
             .await
@@ -2075,6 +2077,7 @@ async fn controller_ed25519_auth_lock_rejects_stolen_orbx_and_unsigned_legacy_ha
             id: 1,
             shell: ShellType::Bash,
             command: "id".to_string(),
+            timeout_secs: None,
         })
         .await
         .expect("send exec");
@@ -2707,6 +2710,7 @@ async fn orbx01_hkdf_e2e_psk_rejects_rogue_node_and_blocks_daemon_nickname_shado
             shell: ShellType::Bash,
             command: "whoami".to_string(),
             expected_node_key: None,
+            timeout_secs: None,
         },
     )
     .await
@@ -2736,6 +2740,7 @@ async fn orbx01_hkdf_e2e_psk_rejects_rogue_node_and_blocks_daemon_nickname_shado
             shell: ShellType::Bash,
             command: "whoami".to_string(),
             expected_node_key: None,
+            timeout_secs: None,
         },
     )
     .await
@@ -2959,6 +2964,7 @@ async fn orbx02_stream_misrouting_rejected_and_hub_visible_enforces_e2e_profile(
             shell: ShellType::Bash,
             command: "id".to_string(),
             expected_node_key: None,
+            timeout_secs: None,
         },
     )
     .await
@@ -2978,6 +2984,7 @@ async fn orbx02_stream_misrouting_rejected_and_hub_visible_enforces_e2e_profile(
             shell: ShellType::Bash,
             command: "id".to_string(),
             expected_node_key: None,
+            timeout_secs: None,
         },
     )
     .await
@@ -3464,6 +3471,7 @@ async fn orbx12_daemon_ipc_expected_node_key_accepts_match_and_rejects_mismatch(
             shell: ShellType::Bash,
             command: "echo should-not-run".to_string(),
             expected_node_key: Some(*wrong_node_pk.as_bytes()),
+            timeout_secs: None,
         },
     )
     .await
@@ -3493,6 +3501,7 @@ async fn orbx12_daemon_ipc_expected_node_key_accepts_match_and_rejects_mismatch(
             shell: ShellType::Bash,
             command: "echo allowed".to_string(),
             expected_node_key: Some(*honest_node_pk.as_bytes()),
+            timeout_secs: None,
         },
     )
     .await
@@ -3517,6 +3526,7 @@ async fn orbx12_daemon_ipc_expected_node_key_accepts_match_and_rejects_mismatch(
             shell: ShellType::Bash,
             command: "echo blocked-again".to_string(),
             expected_node_key: Some(*wrong_node_pk.as_bytes()),
+            timeout_secs: None,
         },
     )
     .await
@@ -3629,4 +3639,261 @@ async fn orbx13_peer_nickname_length_control_and_verified_table_cap_enforced() {
         assert_eq!(err.error_code(), ErrorCode::PolicyViolation);
     }
     assert_eq!(reg.shadowing_violations_len(), MAX_VERIFIED_NICKNAMES);
+}
+
+#[tokio::test]
+async fn client_exec_skips_incoming_heartbeats_sends_client_heartbeats_and_returns_response() {
+    let (host_stream, node_stream) = duplex_pair();
+    let transport = MockTransport::new(vec![ControlMsg::ServerCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        nickname_policy: NicknamePolicy::Blind,
+        idle_session_timeout_secs: None,
+        evict_idle_under_pressure: true,
+    }]);
+    transport.push_relay_stream(host_stream).await;
+
+    let mut client = OrbinvexaClient::with_transport(Arc::clone(&transport) as _);
+    client.set_legacy_unpinned_handshake(true);
+    client.set_exec_heartbeat_interval(Duration::from_millis(50));
+    client.negotiate_capabilities(true).await.expect("caps");
+
+    let node_task = tokio::spawn(async move {
+        let mut node =
+            E2eStreamSession::accept_responder(PeerId::new(1), StreamType::Command, node_stream)
+                .await
+                .expect("node accept");
+
+        // 1. Receive ExecRequest with explicit timeout_secs.
+        let req_id = match node.recv_msg().await.expect("recv req").expect("some req") {
+            E2eMsg::ExecRequest {
+                id,
+                command,
+                timeout_secs,
+                ..
+            } => {
+                assert_eq!(command, "long-job");
+                assert_eq!(timeout_secs, Some(120));
+                id
+            }
+            other => panic!("expected ExecRequest, got {other:?}"),
+        };
+
+        // 2. Interleave multiple Node->Client ExecHeartbeats while also observing Client->Node heartbeats.
+        let mut client_heartbeats = 0usize;
+        for _ in 0..3 {
+            node.send_msg(&E2eMsg::ExecHeartbeat { id: req_id })
+                .await
+                .expect("send node heartbeat");
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            while let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(10), node.recv_msg()).await
+            {
+                assert!(
+                    matches!(msg, E2eMsg::ExecHeartbeat { id } if id == req_id),
+                    "expected client ExecHeartbeat, got {msg:?}"
+                );
+                client_heartbeats += 1;
+            }
+        }
+        assert!(
+            client_heartbeats >= 2,
+            "expected >= 2 client->node heartbeats during long exec, saw {client_heartbeats}"
+        );
+
+        // 3. Deliver final ExecResponse.
+        node.send_msg(&E2eMsg::ExecResponse {
+            id: req_id,
+            stdout: "long-job-complete\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_ms: 250,
+        })
+        .await
+        .expect("send exec response");
+
+        // 4. Subsequent request on the same reused Command session must still work cleanly
+        //    (ignoring any stray in-flight ExecHeartbeat from the client).
+        loop {
+            match node.recv_msg().await.expect("recv next").expect("some next") {
+                E2eMsg::ExecHeartbeat { .. } => continue,
+                E2eMsg::FsListRequest { id, path } => {
+                    assert_eq!(path, "/verify-reuse");
+                    node.send_msg(&E2eMsg::FsListResponse {
+                        id,
+                        entries: vec![],
+                    })
+                    .await
+                    .expect("send fs_ls response");
+                    break;
+                }
+                other => panic!("expected FsListRequest on reused session, got {other:?}"),
+            }
+        }
+    });
+
+    let res = client
+        .exec_with_timeout(
+            PeerId::new(2),
+            ShellType::Bash,
+            "long-job".to_string(),
+            Some(120),
+        )
+        .await
+        .expect("exec must skip heartbeats and succeed");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "long-job-complete\n");
+
+    let entries = client
+        .fs_ls(PeerId::new(2), "/verify-reuse".to_string())
+        .await
+        .expect("reused command session must remain synchronized");
+    assert!(entries.is_empty());
+
+    node_task.await.expect("node task ok");
+}
+
+#[tokio::test]
+async fn daemon_exec_skips_heartbeats_and_propagates_timeout_secs() {
+    use crate::identity_store::resolve_hub_pin_bytes;
+    use crate::session::HandshakeContext;
+    use crypto::{IdentityKeyPair, IdentityPublicKey};
+
+    let dir = temp_test_dir("daemon_exec_hb");
+    let state_file = dir.join("daemon.json");
+    let hub = InMemoryBlindHub::new(NicknamePolicy::Blind);
+
+    let ctrl_kp = Arc::new(IdentityKeyPair::generate());
+    let host_transport = hub.connect_peer(true);
+    let endpoint = HubEndpointConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
+        "localhost",
+        TlsPinMode::Sha256Fingerprint(TEST_HUB_CERT_SHA256.to_string()),
+        None,
+    )
+    .with_controller_identity(Arc::clone(&ctrl_kp));
+
+    let daemon = start_daemon_with_transport(
+        Arc::clone(&host_transport) as _,
+        DaemonStartConfig {
+            endpoint,
+            channel_mode: DaemonChannelMode::Create {
+                password: None,
+                max_peers: 4,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                requested_ttl_secs: None,
+            },
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            state_file: state_file.clone(),
+            identity_key_path: None,
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let report = daemon.status_report().await;
+    let invite_raw = report.invite_key.clone().expect("invite key");
+    let decoded = InviteKey::decode(&invite_raw).expect("decode invite");
+    let expected_ctrl_pk = IdentityPublicKey::new(decoded.controller_public_key.expect("ctrl pk"));
+    let hub_pin_bytes =
+        resolve_hub_pin_bytes(&TlsPinMode::Sha256Fingerprint(decoded.pin.clone()), None);
+    let node_kp = Arc::new(IdentityKeyPair::generate());
+
+    let daemon_task = tokio::spawn(async move { daemon.serve().await });
+
+    // Spawn a node that emits 3 ExecHeartbeats before responding and asserts timeout_secs == Some(45).
+    let node_transport = hub.connect_peer(false);
+    let node_task = tokio::spawn(async move {
+        let mut nc = OrbinvexaClient::with_transport(Arc::clone(&node_transport) as _);
+        nc.set_local_nickname(Some("hb-node".to_string()));
+        nc.negotiate_capabilities(true).await.expect("caps");
+        let h = nc
+            .join_channel(decoded.channel_id.clone(), None, PeerRole::Node)
+            .await
+            .expect("join");
+        let ctx = Arc::new(HandshakeContext {
+            channel_id: decoded.channel_id.clone(),
+            hub_pin_bytes,
+            self_peer_id: h.self_peer_id,
+            e2e_psk: h.e2e_psk.clone(),
+        });
+        while let Ok(Some(incoming)) = node_transport.accept_relay_stream().await {
+            let ctx_ref = Arc::clone(&ctx);
+            let kp_ref = Arc::clone(&node_kp);
+            tokio::spawn(async move {
+                let mut sess = E2eStreamSession::accept_responder_authenticated(
+                    incoming.source_peer_id,
+                    incoming.stream_type,
+                    incoming.stream,
+                    &ctx_ref,
+                    &kp_ref,
+                    expected_ctrl_pk,
+                )
+                .await
+                .expect("accept");
+                while let Ok(Some(msg)) = sess.recv_msg().await {
+                    match msg {
+                        E2eMsg::PeerProfile { .. } => {
+                            let _ = sess
+                                .send_msg(&E2eMsg::PeerProfile {
+                                    nickname: "hb-node".to_string(),
+                                })
+                                .await;
+                        }
+                        E2eMsg::ExecRequest {
+                            id,
+                            timeout_secs,
+                            command,
+                            ..
+                        } => {
+                            assert_eq!(timeout_secs, Some(45));
+                            for _ in 0..3 {
+                                let _ = sess.send_msg(&E2eMsg::ExecHeartbeat { id }).await;
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            let _ = sess
+                                .send_msg(&E2eMsg::ExecResponse {
+                                    id,
+                                    stdout: format!("daemon-hb-ok:{command}"),
+                                    stderr: String::new(),
+                                    exit_code: 0,
+                                    duration_ms: 60,
+                                })
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+                sess.shutdown().await;
+            });
+        }
+    });
+
+    let state = read_state_file(&state_file).expect("read daemon state");
+    match send_ipc_request(
+        state.addr,
+        &state.ipc_token,
+        IpcCommand::Exec {
+            peer: None,
+            node: Some("hb-node".to_string()),
+            wait_secs: 5,
+            shell: ShellType::Bash,
+            command: "build".to_string(),
+            expected_node_key: None,
+            timeout_secs: Some(45),
+        },
+    )
+    .await
+    .expect("ipc exec with heartbeats")
+    {
+        IpcResponse::Exec(res) => {
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "daemon-hb-ok:build");
+        }
+        other => panic!("expected Exec response after heartbeats, got {other:?}"),
+    }
+
+    let _ = send_ipc_request(state.addr, &state.ipc_token, IpcCommand::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), daemon_task).await;
+    node_task.abort();
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -753,6 +753,7 @@ pub fn make_ipc_exec(
     shell: ShellType,
     command: String,
     expected_node_key: Option<[u8; 32]>,
+    timeout_secs: Option<u64>,
 ) -> IpcCommand {
     IpcCommand::Exec {
         peer,
@@ -761,5 +762,6 @@ pub fn make_ipc_exec(
         shell,
         command,
         expected_node_key,
+        timeout_secs,
     }
 }
