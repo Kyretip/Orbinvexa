@@ -1,5 +1,4 @@
 use proto::{E2eMsg, ErrorCode, ShellType};
-use std::fs::OpenOptions;
 
 use crate::exec::{CMD_UTF8_PRELUDE, POWERSHELL_UTF8_PRELUDE, execute_command, wrap_command_utf8};
 use crate::fs_ops::{handle_fs_list, handle_fs_read, handle_fs_write};
@@ -124,6 +123,7 @@ fn fs_utf8_roundtrip_and_windows_file_lock_detection() {
     // Windows exclusive lock test (simulates Excel/Word locking a file with share_mode(0))
     #[cfg(windows)]
     {
+        use std::fs::OpenOptions;
         use std::os::windows::fs::OpenOptionsExt;
         let locked_guard = OpenOptions::new()
             .read(true)

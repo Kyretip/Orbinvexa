@@ -769,6 +769,7 @@ version = "0.2.0"
 dependencies = [
  "bincode",
  "crypto",
+ "libc",
  "lz4_flex",
  "proto",
  "quinn",
@@ -791,6 +792,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "crypto",
+ "libc",
  "orbinvexa-client-core",
  "proto",
  "tokio",
