@@ -4,7 +4,7 @@
   <p><strong>Outbound-only, blind-relay QUIC infrastructure for end-to-end encrypted remote command execution and file transfer.</strong></p>
 
   <p>
-    <a href="https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.0"><img src="https://img.shields.io/github/v/release/Kyretip/Orbinvexa?display_name=tag&label=release&color=0284c7" alt="Release v0.2.0" /></a>
+    <a href="https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.1"><img src="https://img.shields.io/github/v/release/Kyretip/Orbinvexa?display_name=tag&label=release&color=0284c7" alt="Release v0.2.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0284c7" alt="License Apache-2.0" /></a>
     <a href="src/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-64748b" alt="Rust Edition 2024" /></a>
     <a href="https://github.com/Kyretip/Orbinvexa/actions/workflows/ci.yml"><img src="https://github.com/Kyretip/Orbinvexa/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
@@ -143,23 +143,23 @@ Orbinvexa avoids synthetic user-count or throughput marketing claims. Real capac
 
 ### Option A — Pre-built Releases (Zero-Build)
 
-Download binaries for `v0.2.0` directly from [GitHub Releases](https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.0):
+Download binaries for `v0.2.1` directly from [GitHub Releases](https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.1):
 
-- **Direct standalone Windows `.exe` binaries** (no extraction required): `orbinvexa-hub-v0.2.0-windows-x86_64.exe`, `orbinvexa-node-v0.2.0-windows-x86_64.exe`, `orbinvexa-v0.2.0-windows-x86_64.exe`
+- **Direct standalone Windows `.exe` binaries** (no extraction required): `orbinvexa-hub-v0.2.1-windows-x86_64.exe`, `orbinvexa-node-v0.2.1-windows-x86_64.exe`, `orbinvexa-v0.2.1-windows-x86_64.exe`
 - **Portable archives** (binary + `LICENSE` + `NOTICE` + `orbin.example.yaml`):
-  - Windows `.zip`: `orbinvexa-{hub,node,}-v0.2.0-windows-x86_64.zip`
-  - Linux `.tar.gz`: `orbinvexa-{hub,node,}-v0.2.0-linux-x86_64.tar.gz`
-- **Offline Docker image archive:** `orbinvexa-hub-docker-v0.2.0-linux-amd64.tar.gz`
+  - Windows `.zip`: `orbinvexa-{hub,node,}-v0.2.1-windows-x86_64.zip`
+  - Linux `.tar.gz`: `orbinvexa-{hub,node,}-v0.2.1-linux-x86_64.tar.gz`
+- **Offline Docker image archive:** `orbinvexa-hub-docker-v0.2.1-linux-amd64.tar.gz`
 - **Integrity manifest:** `SHA256SUMS.txt` covering all 10 release artifacts
 
 ### Option B — Docker (GHCR or Offline Tarball)
 
 ```bash
 # Pull the hardened non-root Hub image from GitHub Container Registry
-docker pull ghcr.io/kyretip/orbinvexa-hub:v0.2.0
+docker pull ghcr.io/kyretip/orbinvexa-hub:v0.2.1
 
 # Or load the offline release archive on air-gapped hosts
-docker load -i orbinvexa-hub-docker-v0.2.0-linux-amd64.tar.gz
+docker load -i orbinvexa-hub-docker-v0.2.1-linux-amd64.tar.gz
 ```
 
 To deploy with the included hardened Compose stack (`read_only`, `cap_drop: ALL`, non-root `10001:10001`, persistent TLS cert volume):
@@ -233,7 +233,8 @@ For full walkthroughs (Windows PowerShell/CMD, Linux, VPS Docker, SAS verificati
 | **Security** | [`security/ARCHITECTURE.md`](security/ARCHITECTURE.md) | Threat model, layered cryptography, verifiable security proof matrix, and DoS armor |
 | | [`SECURITY.md`](SECURITY.md) | Vulnerability policy, misuse vs. vulnerability boundary, proof matrix, and audit status |
 | | [`security/AUDIT-SUMMARY.md`](security/AUDIT-SUMMARY.md) | Summary of `v0.2.0` internal hardening findings (`ORBX-01`..`ORBX-13`) |
-| **Engineering** | [`documents/OVERVIEW.md`](documents/OVERVIEW.md) | High-level project and workspace summary |
+| **Engineering** | [`CHANGELOG.md`](CHANGELOG.md) | Release notes and change history (`v0.2.1`, `v0.2.0`) |
+| | [`documents/OVERVIEW.md`](documents/OVERVIEW.md) | High-level project and workspace summary |
 | | [`documents/DOC_MAP.md`](documents/DOC_MAP.md) | Complete index of engineering records, smoke tests, and security audit reports |
 
 ---

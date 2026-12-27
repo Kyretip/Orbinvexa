@@ -8,18 +8,18 @@ This guide walks through setting up `orbinvexa-hub`, `orbinvexa-node`, and the `
 
 ### Option A — Pre-built Release Artifacts (Recommended)
 
-Download the `v0.2.0` binaries for your platform from [GitHub Releases](https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.0) and verify their checksums against `SHA256SUMS.txt`:
+Download the `v0.2.1` binaries for your platform from [GitHub Releases](https://github.com/Kyretip/Orbinvexa/releases/tag/v0.2.1) and verify their checksums against `SHA256SUMS.txt`:
 
-- **Windows (no archive extraction needed):** Download the standalone executables (`orbinvexa-hub-v0.2.0-windows-x86_64.exe`, `orbinvexa-node-v0.2.0-windows-x86_64.exe`, `orbinvexa-v0.2.0-windows-x86_64.exe`) or the `.zip` bundles containing `LICENSE`, `NOTICE`, and `orbin.example.yaml`.
+- **Windows (no archive extraction needed):** Download the standalone executables (`orbinvexa-hub-v0.2.1-windows-x86_64.exe`, `orbinvexa-node-v0.2.1-windows-x86_64.exe`, `orbinvexa-v0.2.1-windows-x86_64.exe`) or the `.zip` bundles containing `LICENSE`, `NOTICE`, and `orbin.example.yaml`.
   ```powershell
-  Get-FileHash .\orbinvexa-v0.2.0-windows-x86_64.exe -Algorithm SHA256
+  Get-FileHash .\orbinvexa-v0.2.1-windows-x86_64.exe -Algorithm SHA256
   ```
 - **Linux:** Download the component `.tar.gz` bundles and verify with `sha256sum`:
   ```bash
   sha256sum -c SHA256SUMS.txt --ignore-missing
-  tar -xzf orbinvexa-hub-v0.2.0-linux-x86_64.tar.gz
-  tar -xzf orbinvexa-node-v0.2.0-linux-x86_64.tar.gz
-  tar -xzf orbinvexa-v0.2.0-linux-x86_64.tar.gz
+  tar -xzf orbinvexa-hub-v0.2.1-linux-x86_64.tar.gz
+  tar -xzf orbinvexa-node-v0.2.1-linux-x86_64.tar.gz
+  tar -xzf orbinvexa-v0.2.1-linux-x86_64.tar.gz
   ```
 
 ### Option B — Build from Source
@@ -159,9 +159,9 @@ For internet-facing remote IT intervention or temporary vendor maintenance, depl
    cp .env.example .env
    ```
 3. Edit `.env` and set a strong `12+` character `ORBINVEXA_HUB_PASSWORD` (and optionally a fixed `ORBINVEXA_HOST_MASTER_TOKEN`). Keep `ORBINVEXA_REQUIRE_HOST_AUTH=true` and `ORBINVEXA_REQUIRE_HUB_AUTH=true`.
-4. To pull the pre-built release image from GHCR instead of building locally, uncomment `image: ghcr.io/kyretip/orbinvexa-hub:v0.2` (or `:v0.2.0`) in [`../docker-compose.yml`](../docker-compose.yml) and remove `build: .`. On air-gapped servers, load the offline archive first:
+4. To pull the pre-built release image from GHCR instead of building locally, uncomment `image: ghcr.io/kyretip/orbinvexa-hub:v0.2` (or `:v0.2.1`) in [`../docker-compose.yml`](../docker-compose.yml) and remove `build: .`. On air-gapped servers, load the offline archive first:
    ```bash
-   docker load -i orbinvexa-hub-docker-v0.2.0-linux-amd64.tar.gz
+   docker load -i orbinvexa-hub-docker-v0.2.1-linux-amd64.tar.gz
    ```
 5. Start the container and inspect the TLS fingerprint:
    ```bash
