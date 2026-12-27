@@ -36,7 +36,9 @@ Compiled binaries are placed under `target/release/`: `orbinvexa-hub`, `orbinvex
 
 ---
 
-## 2. Scenario A — Secure Local / LAN End-to-End Walkthrough
+## 2. Scenario A — Private LAN / Homelab End-to-End Walkthrough
+
+This model runs strictly inside your private network with zero internet exposure and supports continuous operation.
 
 ### Step 1: Start `orbinvexa-hub` with Persistent TLS
 
@@ -64,11 +66,11 @@ From the startup banner, copy two values:
 - `TLS SHA-256` (or `TLS BLAKE3`)
 - `Master Token` (auto-generated 48-character hex token because `require_host_auth = true` by default)
 
-> On a trusted home LAN only, you can start the Hub with `--local-open` to skip Master Token and Hub Password gates. Even in `--local-open` mode, TLS pinning and End-to-End Double Ratchet encryption remain active.
+> On a strictly trusted home LAN only, you can start the Hub with `--local-open` to skip Master Token and Hub Password gates. Even in `--local-open` mode, TLS pinning and End-to-End Double Ratchet encryption remain active.
 
 ### Step 2: Start the Controller Daemon (`orbinvexa up`)
 
-`orbinvexa up` creates a blind-relay channel, auto-generates a 128-bit channel password, creates a RAM-only ephemeral Ed25519 Controller identity, and prints a single-line v2 `invite_key=orbx_...`. Pass `-d` (`--detach`) to run in the background, or omit `-d` to keep it attached to the foreground terminal (Ctrl+C shuts it down cleanly and closes the channel).
+`orbinvexa up` creates a blind-relay channel, auto-generates a 128-bit channel password, creates a RAM-only ephemeral Ed25519 Controller identity, and prints a single-line v2 `invite_key=orbx_...`. Pass `-d` (`--detach`) to run in the background, or omit `-d` to keep it attached to the foreground terminal (`Ctrl+C` shuts it down cleanly and closes the channel).
 
 **Linux / macOS:**
 ```bash
@@ -102,7 +104,7 @@ Pass the `orbx_...` key to the target machine (via `ORBINVEXA_KEY` or `--key`). 
 - The channel ID and channel password (split client-side via `HKDF-SHA256` into `hub_join_secret` and `e2e_psk`)
 - The Controller's 32-byte Ed25519 public key (locking command and transfer execution strictly to your Controller)
 
-Use `--root-dir` to confine built-in file commands (`ls`, `read`, `write`, `push`, `pull`) to a specific directory, and keep `--ttl` / `--idle-timeout` active:
+Use `--root-dir` to confine built-in file commands (`ls`, `read`, `write`, `push`, `pull`) to a specific directory (note: `exec` runs with the OS account's privileges), and keep `--ttl` / `--idle-timeout` active:
 
 **Linux target:**
 ```bash
@@ -126,14 +128,14 @@ Because `orbinvexa up -d` is running, subsequent CLI calls route transparently o
 
 # Compare the XXXX-XXXX-XXXX-XXXX SAS printed by `orbinvexa status` with the Node logs.
 # Optionally pin the Node's Ed25519 public key printed on Node startup:
-./orbinvexa --node build-linux --node-pubkey "<NODE_ED25519_HEX>" exec --shell sh "uname -a"
+./orbinvexa --node build-linux --node-pubkey "<NODE_ED25519_HEX>" exec --shell sh --timeout 60 "uname -a"
 
 # Run a Windows CMD or PowerShell command (UTF-8 output is preserved automatically)
 ./orbinvexa --node build-win exec --shell powershell "Get-ChildItem"
 ./orbinvexa --node build-win exec --shell cmd "echo Hello UTF-8"
 
-# Resumable, adaptive LZ4-compressed, BLAKE3-verified file transfer
-./orbinvexa --node build-linux push ./archive.tar.gz ./archive.tar.gz
+# Integrity-verified, adaptive LZ4-compressed, BLAKE3-checked file transfer (best for everyday/medium files)
+./orbinvexa --node build-linux push ./config.tar.gz ./config.tar.gz
 ./orbinvexa --node build-linux pull ./result.log ./result.log
 
 # Tear down: closes the Hub channel, purges daemon.json, and stops the daemon
@@ -142,13 +144,15 @@ Because `orbinvexa up -d` is running, subsequent CLI calls route transparently o
 
 ---
 
-## 3. Scenario B — Public VPS Deployment via Docker (GHCR)
+## 3. Scenario B — External VPS / DMZ Deployment ("Open → Work → Close")
 
-For internet-facing hubs, deploy `orbinvexa-hub` behind a single UDP firewall rule (`4433/udp`) using the hardened non-root Docker Compose stack (`read_only`, `cap_drop: ALL`, `mem_limit: 256m`, `pids_limit: 128`, non-root `10001:10001`).
+For internet-facing remote IT intervention or temporary vendor maintenance, deploy `orbinvexa-hub` behind a single UDP firewall rule using the hardened non-root Docker Compose stack (`read_only`, `cap_drop: ALL`, `mem_limit: 256m`, `pids_limit: 128`, non-root `10001:10001`). Treat internet-facing sessions as **ephemeral ("Open → Work → Close")** — never as an unattended permanent production backdoor.
+
+> **CGNAT & Firewall Tip (`443/udp`):** While the default port is `4433/udp`, binding the Hub to **`443/udp`** (standard QUIC/HTTP3 port) frequently traverses ISP CGNAT and restrictive corporate egress firewalls more reliably. Note that Orbinvexa is strictly QUIC/UDP with **no TCP or WebSocket fallback** if outbound UDP is completely blocked.
 
 ### Step 1: Prepare the VPS
 
-1. Open `4433/udp` in your VPS firewall (for example `ufw allow 4433/udp`).
+1. Open your chosen UDP port in the VPS firewall (for example `ufw allow 4433/udp`, or `ufw allow 443/udp` for CGNAT-friendly egress).
 2. Copy the deployment templates from this repository (`docker-compose.yml`, `orbin.example.yaml`, `.env.example`):
    ```bash
    cp orbin.example.yaml orbin.yaml
@@ -167,7 +171,7 @@ For internet-facing hubs, deploy `orbinvexa-hub` behind a single UDP firewall ru
 
 The `orbinvexa_certs` Docker volume persists `/var/lib/orbinvexa/certs/hub-cert.pem` and `hub-key.pem` (`0600`), so your TLS SHA-256 / BLAKE3 pins survive container restarts and upgrades.
 
-### Step 2: Connect Controller & Node Through the VPS Hub
+### Step 2: Run an Ephemeral Session Through the VPS Hub
 
 On your workstation (supplying both the Host Master Token and the Hub Access Password via environment variables so secrets stay out of command history):
 
@@ -177,16 +181,16 @@ export ORBINVEXA_HUB_PASSWORD="<HUB_ACCESS_PASSWORD>"
 orbinvexa \
   --hub <VPS_PUBLIC_IP>:4433 \
   --pin-sha256 "<VPS_HUB_TLS_SHA256>" \
-  up -d --create-channel --session-ttl 7200
+  up -d --create-channel --session-ttl 3600
 ```
 
-The generated v2 `orbx_...` invite key bundles the VPS address, TLS pin, channel ID, auto-generated channel password, Hub access password, and Controller Ed25519 public key. Transfer it over a private channel to your remote target and start `orbinvexa-node --key "<INVITE_KEY>" --name remote-target`.
+Share the generated v2 `orbx_...` invite key out-of-band with the target machine's owner/operator, have them run `orbinvexa-node --key "<INVITE_KEY>" --name remote-target --ttl 3600 --idle-timeout 600`, verify the 64-bit SAS, complete the intervention, and immediately close the channel with `orbinvexa down`.
 
 ---
 
 ## Next Steps
 
 - Customize defaults and profiles: [`configuration.md`](configuration.md)
-- Explore all CLI subcommands, daemon IPC, and `--json` mode: [`roles-and-cli.md`](roles-and-cli.md)
-- Review deployment patterns and network diagrams: [`topologies.md`](topologies.md)
-- Review the threat model and security controls: [`../security/ARCHITECTURE.md`](../security/ARCHITECTURE.md)
+- Explore all CLI subcommands (`--timeout`, `--json`), daemon IPC, and limits: [`roles-and-cli.md`](roles-and-cli.md)
+- Review operating models, vendor-support flows, and network constraints: [`topologies.md`](topologies.md)
+- Review the threat model and verifiable security proof matrix: [`../security/ARCHITECTURE.md`](../security/ARCHITECTURE.md)

@@ -34,7 +34,7 @@ Inside a unified `orbin.yaml`:
 | :--- | :--- | :--- | :--- | :--- |
 | — | `-c`, `--config` | `ORBINVEXA_CONFIG` | auto-discover | Path to `orbin.yaml`, `.orbin`, or `hub.toml` |
 | `bind_ip` | `--bind-ip` | `ORBINVEXA_BIND_IP` | `0.0.0.0` | QUIC UDP bind address |
-| `bind_port` | `-p`, `--bind-port` | `ORBINVEXA_BIND_PORT` | `4433` | QUIC UDP bind port |
+| `bind_port` | `-p`, `--bind-port` | `ORBINVEXA_BIND_PORT` | `4433` | QUIC UDP bind port (`443/udp` recommended on CGNAT / strict egress networks; UDP-only, no TCP/WS fallback) |
 | `max_total_connections` | `--max-total-connections` | `ORBINVEXA_MAX_TOTAL_CONNECTIONS` | `1024` | Global active QUIC connection cap |
 | `max_peers_per_channel` | `--max-peers-per-channel` | `ORBINVEXA_MAX_PEERS_PER_CHANNEL` | `16` | Global max peers per channel (`>= 2`) |
 | `max_channels` | `--max-channels` | `ORBINVEXA_MAX_CHANNELS` | `1024` | Global concurrent active channel cap |
@@ -67,38 +67,39 @@ Logging verbosity is controlled via standard `RUST_LOG` (default: `info`).
 
 ## 3. Controller (`client:`) & Node (`node:`) Configuration
 
-| YAML Key | Scope | CLI Flag | Environment Variable | Default |
-| :--- | :--- | :--- | :--- | :--- |
-| — | Both | `-c`, `--config` | `ORBINVEXA_CONFIG` | auto-discover |
-| `hub` | `client:` | `--hub` | `ORBINVEXA_HUB` | `127.0.0.1:4433` |
-| `server_name` | `client:` | `--server-name` | — | `localhost` |
-| `pin_sha256` | `client:` | `--pin-sha256` | `ORBINVEXA_PIN_SHA256` | none (pin required) |
-| `pin_blake3` | `client:` | `--pin-blake3` | `ORBINVEXA_PIN_BLAKE3` | none (pin required) |
-| `insecure` | `client:` | `--insecure` | — | `false` (dev/test only) |
-| `token` | `client:` | `--token` | `ORBINVEXA_HOST_TOKEN` | none |
-| `hub_password` | `client:` | `--hub-password` | `ORBINVEXA_HUB_PASSWORD` | none |
-| `channel` | `client:` | `--channel` | `ORBINVEXA_CHANNEL` | none |
-| `password` | `client:` | `-p`, `--password` | `ORBINVEXA_CHANNEL_PASSWORD` | none |
-| `key` | `client:` | `--key` | `ORBINVEXA_KEY` | none |
-| `strict_blind` | `client:` | `--strict-blind` / `--allow-hub-visible` | `ORBINVEXA_STRICT_BLIND` | `true` |
-| `node` | `client:` | `--node` | — | auto-select newest node |
-| `node_pubkey` | `client:` | `--node-pubkey` | `ORBINVEXA_NODE_PUBKEY` | none |
-| `identity_key_path` | `client:` | `--identity-key` | `ORBINVEXA_IDENTITY_KEY` | ephemeral (RAM-only) |
-| — | CLI only | `--state-file` | `ORBINVEXA_DAEMON_STATE` | OS user runtime dir |
-| `chunk_size` | `client:` / `node:` | `--chunk-size` | — | `262144` (256 KiB) |
-| `max_transfer_bytes` | `client:` / `node:` | `--max-transfer-bytes` | `ORBINVEXA_MAX_TRANSFER_BYTES` | `17179869184` (16 GiB) |
-| `wait_secs` | `client:` | `--wait-secs` | — | `10` |
-| `name` | `node:` | `--name` | `ORBINVEXA_NODE_NAME` | none |
-| `controller_pubkey` | `node:` | `--controller-pubkey` | `ORBINVEXA_CONTROLLER_PUBKEY` | from v2 `orbx_` key |
-| `node_ttl_secs` | `node:` | `--ttl` | `ORBINVEXA_NODE_TTL_SECS` | `3600` (1h; `0` = unlimited) |
-| `node_idle_timeout_secs` | `node:` | `--idle-timeout` | `ORBINVEXA_NODE_IDLE_TIMEOUT_SECS` | `900` (15m; `0` = disabled) |
-| `node_root_dir` | `node:` | `--root-dir` | `ORBINVEXA_NODE_ROOT_DIR` | none (unrestricted) |
+| YAML Key | Scope | CLI Flag | Environment Variable | Default | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| — | Both | `-c`, `--config` | `ORBINVEXA_CONFIG` | auto-discover | Path to `orbin.yaml` or `.orbin` |
+| `hub` | `client:` | `--hub` | `ORBINVEXA_HUB` | `127.0.0.1:4433` | Hub QUIC socket address |
+| `server_name` | `client:` | `--server-name` | — | `localhost` | TLS SNI server name |
+| `pin_sha256` | `client:` | `--pin-sha256` | `ORBINVEXA_PIN_SHA256` | none (pin required) | Hub TLS SHA-256 fingerprint |
+| `pin_blake3` | `client:` | `--pin-blake3` | `ORBINVEXA_PIN_BLAKE3` | none (pin required) | Hub TLS BLAKE3 fingerprint |
+| `insecure` | `client:` | `--insecure` | — | `false` | Dev/test only; skips TLS pinning |
+| `token` | `client:` | `--token` | `ORBINVEXA_HOST_TOKEN` | none | Host Master Token |
+| `hub_password` | `client:` | `--hub-password` | `ORBINVEXA_HUB_PASSWORD` | none | Hub entry password |
+| `channel` | `client:` | `--channel` | `ORBINVEXA_CHANNEL` | none | Target channel ID |
+| `password` | `client:` | `-p`, `--password` | `ORBINVEXA_CHANNEL_PASSWORD` | none | Channel password (HKDF split client-side) |
+| `key` | `client:` | `--key` | `ORBINVEXA_KEY` | none | Single-line `orbx_...` invite key |
+| `strict_blind` | `client:` | `--strict-blind` / `--allow-hub-visible` | `ORBINVEXA_STRICT_BLIND` | `true` | Rejects `hub_visible` Hubs by default |
+| `node` | `client:` | `--node` | — | auto-select newest node | Target Node nickname (E2E verified) |
+| `node_pubkey` | `client:` | `--node-pubkey` | `ORBINVEXA_NODE_PUBKEY` | none | Optional Node Ed25519 pin (64 hex chars) |
+| `identity_key_path` | `client:` | `--identity-key` | `ORBINVEXA_IDENTITY_KEY` | ephemeral (RAM-only) | Optional persistent Controller Ed25519 key path |
+| — | CLI `exec` | `--timeout` | — | `300` (5m) | Per-command execution timeout in seconds (`0` = unlimited) |
+| — | CLI only | `--state-file` | `ORBINVEXA_DAEMON_STATE` | OS user runtime dir | Path to `daemon.json` |
+| `chunk_size` | `client:` / `node:` | `--chunk-size` | — | `262144` (256 KiB) | File transfer chunk size |
+| `max_transfer_bytes` | `client:` / `node:` | `--max-transfer-bytes` | `ORBINVEXA_MAX_TRANSFER_BYTES` | `17179869184` (16 GiB) | Hard upper cap per single file transfer |
+| `wait_secs` | `client:` | `--wait-secs` | — | `10` | Peer discovery wait timeout |
+| `name` | `node:` | `--name` | `ORBINVEXA_NODE_NAME` | none | Node nickname (E2E-only under `blind`) |
+| `controller_pubkey` | `node:` | `--controller-pubkey` | `ORBINVEXA_CONTROLLER_PUBKEY` | from v2 `orbx_` key | Mandatory Controller Ed25519 pin by default |
+| `node_ttl_secs` | `node:` | `--ttl` | `ORBINVEXA_NODE_TTL_SECS` | `3600` (1h; `0` = unlimited) | Local Node self-termination TTL |
+| `node_idle_timeout_secs` | `node:` | `--idle-timeout` | `ORBINVEXA_NODE_IDLE_TIMEOUT_SECS` | `900` (15m; `0` = disabled) | Local Node authenticated inactivity timeout |
+| `node_root_dir` | `node:` | `--root-dir` | `ORBINVEXA_NODE_ROOT_DIR` | none (unrestricted) | Confines built-in file APIs (`ls`/`read`/`write`/`push`/`pull`) only — **not** `exec` |
 
 ---
 
 ## 4. Practical Profile Examples
 
-### Profile 1 — Trusted Local LAN / Homelab (`orbin.yaml`)
+### Profile 1 — Private LAN / Homelab (`orbin.yaml`, 24/7 Capable)
 
 ```yaml
 hub:
@@ -123,9 +124,9 @@ node:
   node_root_dir: "/srv/orbinvexa-work"
 ```
 
-### Profile 2 — Internet-Facing Public VPS (Hardened)
+### Profile 2 — External VPS / DMZ (Hardened Ephemeral "Open → Work → Close" Relay)
 
-Pair this `orbin.yaml` with `.env` (see [`../.env.example`](../.env.example) and [`../docker-compose.yml`](../docker-compose.yml)) so `ORBINVEXA_HUB_PASSWORD` and `ORBINVEXA_HOST_MASTER_TOKEN` stay out of the YAML file:
+Pair this `orbin.yaml` with `.env` (see [`../.env.example`](../.env.example) and [`../docker-compose.yml`](../docker-compose.yml)) so `ORBINVEXA_HUB_PASSWORD` and `ORBINVEXA_HOST_MASTER_TOKEN` stay out of the YAML file. Set `bind_port: 443` (with matching Docker port mapping `443:443/udp`) if clients frequently connect through CGNAT or strict egress firewalls:
 
 ```yaml
 hub:

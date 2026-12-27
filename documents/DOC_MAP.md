@@ -1,6 +1,16 @@
 # ORBINVEXA — Documentation Map (`DOC_MAP`)
 
-## Overview
+## Root, Handbook & Security Guides
+- [`../README.md`](../README.md) — Product positioning, operating models, anti-persistence design, architecture, and quick start.
+- [`../SECURITY.md`](../SECURITY.md) — Vulnerability disclosure policy, misuse vs. vulnerability boundary, verifiable security proof matrix, and audit status.
+- [`../security/ARCHITECTURE.md`](../security/ARCHITECTURE.md) — Threat model, trust boundaries, layered cryptography, Hub visibility matrix, verifiable proof matrix, and DoS/IPC hardening.
+- [`../security/AUDIT-SUMMARY.md`](../security/AUDIT-SUMMARY.md) — Concise summary of `v0.2.0` internal hardening findings (`ORBX-01`..`ORBX-13`).
+- [`../handbook/quickstart.md`](../handbook/quickstart.md) — Step-by-step installation and LAN / external VPS setup walkthroughs.
+- [`../handbook/configuration.md`](../handbook/configuration.md) — Unified `orbin.yaml` schema, `ORBINVEXA_*` environment variables, precedence rules, and profiles.
+- [`../handbook/roles-and-cli.md`](../handbook/roles-and-cli.md) — Runtime roles, CLI subcommands (`--timeout`, `--json`), daemon IPC, Hub console, and practical limits.
+- [`../handbook/topologies.md`](../handbook/topologies.md) — Private LAN, remote IT / vendor support, AI-agent integration, and network/transfer constraints.
+
+## Engineering Overview
 - [`OVERVIEW.md`](OVERVIEW.md) — High-level architectural overview of the project.
 
 ## Release & Phase Records
